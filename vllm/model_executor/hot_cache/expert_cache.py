@@ -98,10 +98,14 @@ class ExpertCacheMetrics:
 @dataclass
 class LayerExpertHost:
     layer_idx: int
-    w13_host: torch.Tensor
-    w2_host: torch.Tensor
+    w13_host: torch.Tensor | None
+    w2_host: torch.Tensor | None
     w13_name: str
     w2_name: str
+
+    @property
+    def is_warm(self) -> bool:
+        return self.w13_host is not None and self.w2_host is not None
 
 
 class ExpertCache:
@@ -143,6 +147,7 @@ class ExpertCache:
         self.bytes_per_expert = int(w13_hot[0].nbytes + w2_hot[0].nbytes)
         self.usage_hits: dict[tuple[int, int], int] = {}
         self.cold = None
+        self.cold_spill_bytes = 0
         self._pending_overflow: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def invalidate(self) -> None:
@@ -231,8 +236,7 @@ class ExpertCache:
         self, layer_idx: int, unique: Sequence[int]
     ) -> tuple[torch.Tensor, torch.Tensor, dict[int, int]]:
         """Gather U experts into temp GPU tables. Returns (w13, w2, e→slot)."""
-        host = self.layers.get(layer_idx)
-        if host is None:
+        if layer_idx not in self.layers and self.cold is None:
             raise KeyError(f"no host experts for layer {layer_idx}")
         u = len(unique)
         dev = self.w13_hot.device
@@ -242,14 +246,30 @@ class ExpertCache:
         mapping: dict[int, int] = {}
         for i, e in enumerate(unique):
             ei = int(e)
-            tmp_w13[i].copy_(host.w13_host[ei])
-            tmp_w2[i].copy_(host.w2_host[ei])
+            src_w13, src_w2 = self._fetch_expert(layer_idx, ei)
+            tmp_w13[i].copy_(src_w13)
+            tmp_w2[i].copy_(src_w2)
             mapping[ei] = i
             self.metrics.hc_expert_misses += 1
             self.metrics.hc_h2d_bytes += self.bytes_per_expert
             key = (layer_idx, ei)
             self.usage_hits[key] = self.usage_hits.get(key, 0) + 1
         return tmp_w13, tmp_w2, mapping
+
+    def spill_hosts(self, cold) -> int:
+        """Dump warm expert hosts to ``cold`` and free RAM. Returns bytes freed."""
+        freed = 0
+        for layer_idx, host in self.layers.items():
+            if not host.is_warm:
+                continue
+            assert host.w13_host is not None and host.w2_host is not None
+            cold.dump_layer(layer_idx, host.w13_host, host.w2_host)
+            freed += int(host.w13_host.nbytes + host.w2_host.nbytes)
+            host.w13_host = None
+            host.w2_host = None
+        self.cold = cold
+        self.cold_spill_bytes = freed
+        return freed
 
     def note_speculative(self, n_issued: int, nbytes: int) -> None:
         self.metrics.hc_spec_issued += n_issued
@@ -281,7 +301,9 @@ class ExpertCache:
         for layer_idx, expert_id, hits in ranked:
             if loaded >= self.S:
                 break
-            if not (0 <= expert_id < self.E) or layer_idx not in self.layers:
+            if not (0 <= expert_id < self.E):
+                continue
+            if layer_idx not in self.layers and self.cold is None:
                 continue
             self.usage_hits[(layer_idx, expert_id)] = hits
             self.ensure_resident(layer_idx, expert_id, demand=False)
@@ -386,18 +408,24 @@ class ExpertCache:
         slot.held = False
         self._key_to_slot[key] = slot_idx
 
-    def _copy_expert(self, layer_idx: int, expert_id: int, slot_idx: int) -> None:
+    def _fetch_expert(
+        self, layer_idx: int, expert_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return CPU tensors for one expert from warm host or cold spill."""
         host = self.layers.get(layer_idx)
-        dst_w13 = self.w13_hot[slot_idx]
-        dst_w2 = self.w2_hot[slot_idx]
-        if host is not None:
-            src_w13 = host.w13_host[expert_id]
-            src_w2 = host.w2_host[expert_id]
-        elif self.cold is not None:
+        if host is not None and host.is_warm:
+            assert host.w13_host is not None and host.w2_host is not None
+            return host.w13_host[expert_id], host.w2_host[expert_id]
+        if self.cold is not None:
             src_w13, src_w2 = self.cold.load_expert(layer_idx, expert_id)
             self.metrics.hc_hits_cold_pagecache += 1
-        else:
-            raise KeyError(f"no host experts for layer {layer_idx}")
+            return src_w13, src_w2
+        raise KeyError(f"no host/cold experts for layer {layer_idx} expert {expert_id}")
+
+    def _copy_expert(self, layer_idx: int, expert_id: int, slot_idx: int) -> None:
+        dst_w13 = self.w13_hot[slot_idx]
+        dst_w2 = self.w2_hot[slot_idx]
+        src_w13, src_w2 = self._fetch_expert(layer_idx, expert_id)
         stream = self.copy_stream
         if stream is not None and dst_w13.is_cuda:
             fork = torch.cuda.Event()

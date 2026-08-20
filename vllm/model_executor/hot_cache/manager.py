@@ -726,7 +726,7 @@ class HotCacheOffloader(BaseOffloader):
             out = self.expert_cache.prepare_moe_experts(layer_idx, topk_ids)
         except OverflowError:
             return None
-        self.metrics.merge_expert(self.expert_cache.metrics)
+        self._sync_expert_metrics()
         return out
 
     def iter_moe_expert_waves(
@@ -745,8 +745,18 @@ class HotCacheOffloader(BaseOffloader):
             self._overflow_keep = pending
             self._bind_moe_expert_weights(tmp_w13, tmp_w2)
             self.expert_cache._pending_overflow = None
-        self.metrics.merge_expert(self.expert_cache.metrics)
+        self._sync_expert_metrics()
         return waves
+
+    def _sync_expert_metrics(self) -> None:
+        if self.expert_cache is None:
+            return
+        self.metrics.merge_expert(self.expert_cache.metrics)
+        cold = self.expert_cache.cold
+        if cold is not None:
+            self.metrics.hc_cold_loads = int(cold.loads)
+            self.metrics.hc_cold_load_ms = float(cold.load_ms)
+            self.metrics.hc_cold_spill_bytes = int(self.expert_cache.cold_spill_bytes)
 
     def finish_moe_experts(self, layer_idx: int) -> None:
         if self.expert_cache is not None:
@@ -760,7 +770,7 @@ class HotCacheOffloader(BaseOffloader):
             self._bind_moe_expert_weights(
                 self.expert_cache.w13_static, self.expert_cache.w2_static
             )
-            self.metrics.merge_expert(self.expert_cache.metrics)
+            self._sync_expert_metrics()
 
     def stabilize_moe_output(
         self, layer_idx: int, fused_out: torch.Tensor
@@ -856,7 +866,7 @@ class HotCacheOffloader(BaseOffloader):
                 k = min(n, int(logits.shape[-1]))
                 _, ids = torch.topk(logits, k, dim=-1)
             cache.prefetch_speculative(nxt, cache.unique_experts(ids))
-            self.metrics.merge_expert(cache.metrics)
+            self._sync_expert_metrics()
         except Exception:
             return
 
@@ -957,9 +967,23 @@ class HotCacheOffloader(BaseOffloader):
                 self.default_model_id or "default",
                 self._pin,
             )
-            for layer_idx, host in layers.items():
-                cold.dump_layer(layer_idx, host.w13_host, host.w2_host)
-            self.expert_cache.cold = cold
+            freed = self.expert_cache.spill_hosts(cold)
+            for unit in moe_units:
+                for name in list(unit.param_names):
+                    if not (name.endswith("w13_weight") or name.endswith("w2_weight")):
+                        continue
+                    host_t = unit.cpu_storage.pop(name, None)
+                    if host_t is not None:
+                        unit.nbytes = max(0, unit.nbytes - param_nbytes(host_t))
+                        del host_t
+            if self.store is not None and freed:
+                self.store.release_bytes(freed)
+            self.metrics.hc_cold_spill_bytes = freed
+            logger.info(
+                "[HotCache] cold spill dir=%s freed_warm=%.3fGiB experts_dumped",
+                self.cfg.cold_dir,
+                freed / GiB,
+            )
         if self.cfg.usage_path:
             loaded = self.expert_cache.warm_from_usage(load_usage(self.cfg.usage_path))
             logger.info(

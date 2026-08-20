@@ -64,3 +64,20 @@ def test_hot_cache_tiny_mixtral_compact_graphs():
         [*_HC, "--hot-cache-expert-slots", "8"],
         [],
     )
+
+
+def test_hot_cache_tiny_mixtral_compact_cold_spill(tmp_path):
+    """Compact MoE with cold spill: experts on disk, not warm RAM; text match."""
+    cold = str(tmp_path / "hc_cold")
+    compare_two_settings(
+        "TitanML/tiny-mixtral",
+        [
+            *_HC,
+            "--hot-cache-expert-slots",
+            "4",
+            "--hot-cache-cold-dir",
+            cold,
+            "--enforce-eager",
+        ],
+        ["--enforce-eager"],
+    )

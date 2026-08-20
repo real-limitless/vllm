@@ -169,7 +169,8 @@ class HotCacheConfig:
     """Optional usage hotlist path. None disables persistence."""
 
     cold_dir: str | None = None
-    """Optional NVMe/mmap cold tier. None disables. Phase 3 P2."""
+    """Optional disk cold spill for compact MoE experts. Dumps warm hosts,
+    frees RAM, loads on miss (disk → pin stage → H2D). None disables."""
 
     wave_on_overflow: bool = True
     """If unique experts U > S, run the layer in waves. Else raise."""

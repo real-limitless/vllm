@@ -259,4 +259,61 @@ def test_cold_tier_loads_when_host_missing(tmp_path):
     cache.layers.clear()
     slot = cache.ensure_resident(0, 1)
     assert cache.metrics.hc_hits_cold_pagecache == 1
+    assert cold.loads == 1
     torch.testing.assert_close(cache.w13_hot[slot], ref)
+
+
+def test_cold_spill_frees_host_and_reloads(tmp_path):
+    from vllm.model_executor.hot_cache.cold import ColdStore
+
+    cache = _cache(s=2, e=4)
+    host = cache.layers[0]
+    ref_w13 = host.w13_host[2].clone()
+    ref_w2 = host.w2_host[2].clone()
+    one = int(host.w13_host[0].nbytes + host.w2_host[0].nbytes)
+    warm_bytes = int(host.w13_host.nbytes + host.w2_host.nbytes)
+    cold = ColdStore(str(tmp_path / "spill"), "toy", pin=False)
+    freed = cache.spill_hosts(cold)
+    assert freed == warm_bytes
+    assert cache.cold_spill_bytes == warm_bytes
+    assert cold.bytes_dumped == warm_bytes
+    # bytes_dumped tracks tensor payload (not full fused bank × E)
+    assert cold.bytes_dumped == one * 4
+    assert not host.is_warm
+    assert host.w13_host is None and host.w2_host is None
+    assert cold.has_expert(0, 2)
+    slot = cache.ensure_resident(0, 2)
+    assert cache.metrics.hc_hits_cold_pagecache == 1
+    torch.testing.assert_close(cache.w13_hot[slot], ref_w13)
+    torch.testing.assert_close(cache.w2_hot[slot], ref_w2)
+
+
+def test_cold_spill_pin_staging_and_missing_raises(tmp_path):
+    from vllm.model_executor.hot_cache.cold import ColdStore
+
+    cache = _cache(s=2, e=4)
+    cold = ColdStore(str(tmp_path / "pin"), "toy", pin=True)
+    cache.spill_hosts(cold)
+    w13, w2 = cold.load_expert(0, 0)
+    assert w13.is_pinned() and w2.is_pinned()
+    # Reuse staging buffers on second load
+    w13b, _ = cold.load_expert(0, 1)
+    assert w13b.data_ptr() == w13.data_ptr()
+    try:
+        cold.load_expert(0, 99)
+        raise AssertionError("expected FileNotFoundError")
+    except FileNotFoundError:
+        pass
+
+
+def test_cold_overflow_tables_from_spill(tmp_path):
+    from vllm.model_executor.hot_cache.cold import ColdStore
+
+    cache = _cache(s=2, e=8)
+    cold = ColdStore(str(tmp_path / "ovf"), "toy", pin=False)
+    cache.spill_hosts(cold)
+    unique = [0, 1, 2, 3]
+    tmp_w13, tmp_w2, mapping = cache.build_overflow_tables(0, unique)
+    assert tmp_w13.shape[0] == 4
+    assert mapping[3] == 3
+    assert cache.metrics.hc_hits_cold_pagecache == 4

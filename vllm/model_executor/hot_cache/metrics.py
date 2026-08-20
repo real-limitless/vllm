@@ -33,6 +33,9 @@ class HotCacheMetrics:
     hc_unique_experts_prefill: int = 0
     hc_compact_slots: int = 0
     hc_hits_cold_pagecache: int = 0
+    hc_cold_spill_bytes: int = 0
+    hc_cold_loads: int = 0
+    hc_cold_load_ms: float = 0.0
 
     @property
     def hc_hit_rate(self) -> float:
@@ -52,7 +55,12 @@ class HotCacheMetrics:
         self.hc_expert_waves = getattr(other, "hc_expert_waves", 0)
         self.hc_h2d_expert_ms = getattr(other, "hc_h2d_expert_ms", 0.0)
         self.hc_unique_experts_prefill = getattr(other, "hc_unique_experts_prefill", 0)
-        self.hc_hits_cold_pagecache = getattr(other, "hc_hits_cold_pagecache", 0)
+        cold_hits = getattr(other, "hc_hits_cold_pagecache", 0)
+        self.hc_hits_cold_pagecache = cold_hits
+        self.hc_cold_loads = cold_hits
+        self.hc_cold_spill_bytes = getattr(
+            other, "cold_spill_bytes", self.hc_cold_spill_bytes
+        )
 
     def as_dict(self) -> dict[str, float | int]:
         return {
@@ -81,6 +89,9 @@ class HotCacheMetrics:
             "hc_unique_experts_prefill": self.hc_unique_experts_prefill,
             "hc_compact_slots": self.hc_compact_slots,
             "hc_hits_cold_pagecache": self.hc_hits_cold_pagecache,
+            "hc_cold_spill_bytes": self.hc_cold_spill_bytes,
+            "hc_cold_loads": self.hc_cold_loads,
+            "hc_cold_load_ms": self.hc_cold_load_ms,
         }
 
     def log(self) -> None:
