@@ -14,6 +14,7 @@ HotCachePolicy = Literal["lfru", "lru"]
 HotCacheGranularity = Literal["layer", "block"]
 HotCacheRetain = Literal["largest", "first", "none"]
 HotCacheMultiModelMode = Literal["whole", "layerwise", "hybrid"]
+HotCacheFallback = Literal["bank", "error"]
 
 
 @config
@@ -155,6 +156,27 @@ class HotCacheConfig:
     default_model_id: str = ""
     """Id for the already-loaded --model. Empty uses served_model_name."""
 
+    expert_slots: int = 0
+    """Compact MoE GPU slots S. 0 = auto from hot_budget / bytes_per_expert."""
+
+    lookahead_n: int = 0
+    """Speculative next-layer experts. 0 = off."""
+
+    io_depth: int = 2
+    """Outstanding demand H2D copies (WARP default 2)."""
+
+    usage_path: str | None = None
+    """Optional usage hotlist path. None disables persistence."""
+
+    cold_dir: str | None = None
+    """Optional NVMe/mmap cold tier. None disables. Phase 3 P2."""
+
+    wave_on_overflow: bool = True
+    """If unique experts U > S, run the layer in waves. Else raise."""
+
+    fallback: HotCacheFallback = "bank"
+    """When auto S < top_k*2: use Phase 1 full bank, or raise."""
+
 
 @config
 class OffloadConfig:
@@ -212,6 +234,12 @@ class OffloadConfig:
                     f"hotcache.prefetch_step ({self.hotcache.prefetch_step}) "
                     "must be >= 1 when hot-cache is enabled."
                 )
+            if self.hotcache.expert_slots < 0:
+                raise ValueError("hotcache.expert_slots must be >= 0")
+            if self.hotcache.lookahead_n < 0:
+                raise ValueError("hotcache.lookahead_n must be >= 0")
+            if self.hotcache.io_depth < 1:
+                raise ValueError("hotcache.io_depth must be >= 1")
             if not 0 < self.hotcache.headroom_ratio <= 1:
                 raise ValueError(
                     f"hotcache.headroom_ratio ({self.hotcache.headroom_ratio}) "

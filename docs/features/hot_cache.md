@@ -37,3 +37,7 @@ UVA (`--cpu-offload-gb`), prefetch offload, and `--enable-sleep-mode`
 | `--hot-cache-prefetch-step` | Upcoming units to H2D |
 | `--hot-cache-pin-trunk` | Keep attn / router / shared experts on GPU |
 | `--hot-cache-params` | Segment whitelist (`gate_up_proj`, `experts`, …) |
+| `--hot-cache-expert-slots` | Compact MoE GPU slots S (0 = Phase 1 full bank) |
+| `--hot-cache-lookahead-n` | Speculative next-layer experts (0 = off) |
+| `--hot-cache-io-depth` | Outstanding demand H2D (default 2) |
+| `--hot-cache-fallback` | `bank` (default) or `error` if compact cannot run |

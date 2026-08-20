@@ -48,3 +48,19 @@ def test_hot_cache_tiny_mixtral():
         _HC,
         [],
     )
+
+
+def test_hot_cache_tiny_mixtral_compact_min():
+    compare_two_settings(
+        "TitanML/tiny-mixtral",
+        [*_HC, "--hot-cache-expert-slots", "4", "--enforce-eager"],
+        ["--enforce-eager"],
+    )
+
+
+def test_hot_cache_tiny_mixtral_compact_graphs():
+    compare_two_settings(
+        "TitanML/tiny-mixtral",
+        [*_HC, "--hot-cache-expert-slots", "8"],
+        [],
+    )

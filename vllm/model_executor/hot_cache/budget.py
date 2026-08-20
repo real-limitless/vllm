@@ -51,6 +51,8 @@ def plan_memory(
     gpu_total_bytes: int,
     host_total_bytes_: int,
     kv_reserved_bytes: int = 0,
+    extra_warm_bytes: int = 0,
+    reserved_hot_bytes: int = 0,
 ) -> MemoryPlan:
     """Plan window width W and refuse if the floor does not fit."""
     unit_bytes_max = max((u.nbytes for u in units), default=0)
@@ -76,8 +78,10 @@ def plan_memory(
         leftover = max(usable_gpu - floor - kv_reserved_bytes, 0)
         if leftover:
             hot = min(hot, leftover)
+    if reserved_hot_bytes:
+        hot = max(hot - reserved_hot_bytes, 0)
 
-    warm_need = sum(u.nbytes for u in units)
+    warm_need = sum(u.nbytes for u in units) + extra_warm_bytes
     if cfg.warm_budget_gb:
         warm = int(cfg.warm_budget_gb * GiB)
     else:

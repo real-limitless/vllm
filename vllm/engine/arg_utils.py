@@ -548,6 +548,12 @@ class EngineArgs:
     hot_cache_max_models: int = HotCacheConfig.max_models
     hot_cache_models: list[str] | None = None
     hot_cache_min_dwell_ms: float = HotCacheConfig.min_dwell_ms
+    hot_cache_expert_slots: int = HotCacheConfig.expert_slots
+    hot_cache_lookahead_n: int = HotCacheConfig.lookahead_n
+    hot_cache_io_depth: int = HotCacheConfig.io_depth
+    hot_cache_usage_path: str | None = HotCacheConfig.usage_path
+    hot_cache_cold_dir: str | None = HotCacheConfig.cold_dir
+    hot_cache_fallback: str = HotCacheConfig.fallback
     gpu_memory_utilization: float = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     max_num_batched_tokens: int | None = None
@@ -1356,6 +1362,24 @@ class EngineArgs:
                 "Different architectures are unsupported."
             ),
         )
+        slots_kw = dict(hc_kwargs["expert_slots"])
+        slots_kw["dest"] = "hot_cache_expert_slots"
+        offload_group.add_argument("--hot-cache-expert-slots", **slots_kw)
+        look_kw = dict(hc_kwargs["lookahead_n"])
+        look_kw["dest"] = "hot_cache_lookahead_n"
+        offload_group.add_argument("--hot-cache-lookahead-n", **look_kw)
+        iod_kw = dict(hc_kwargs["io_depth"])
+        iod_kw["dest"] = "hot_cache_io_depth"
+        offload_group.add_argument("--hot-cache-io-depth", **iod_kw)
+        usage_kw = dict(hc_kwargs["usage_path"])
+        usage_kw["dest"] = "hot_cache_usage_path"
+        offload_group.add_argument("--hot-cache-usage-path", **usage_kw)
+        cold_kw = dict(hc_kwargs["cold_dir"])
+        cold_kw["dest"] = "hot_cache_cold_dir"
+        offload_group.add_argument("--hot-cache-cold-dir", **cold_kw)
+        fb_kw = dict(hc_kwargs["fallback"])
+        fb_kw["dest"] = "hot_cache_fallback"
+        offload_group.add_argument("--hot-cache-fallback", **fb_kw)
 
         # Multimodal related configs
         multimodal_kwargs = get_kwargs(MultiModalConfig)
@@ -2598,6 +2622,12 @@ class EngineArgs:
                 min_dwell_ms=self.hot_cache_min_dwell_ms,
                 extra_models=extra_models,
                 default_model_id=default_model_id,
+                expert_slots=self.hot_cache_expert_slots,
+                lookahead_n=self.hot_cache_lookahead_n,
+                io_depth=self.hot_cache_io_depth,
+                usage_path=self.hot_cache_usage_path,
+                cold_dir=self.hot_cache_cold_dir,
+                fallback=self.hot_cache_fallback,  # type: ignore[arg-type]
             ),
         )
 

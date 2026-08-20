@@ -1562,6 +1562,7 @@ def _prepare_expert_assignment(
     naive_block_assignment = (
         expert_map is None
         and num_tokens * top_k_num * 4 <= global_num_experts
+        and not ignore_invalid_experts
         and not (
             (use_int8_w8a16 or use_int4_w4a16)
             and block_shape is not None

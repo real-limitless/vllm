@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Generator
 from typing import TYPE_CHECKING
 
+import torch
 import torch.nn as nn
 
 import vllm.envs as envs
@@ -99,6 +100,31 @@ class BaseOffloader(ABC):
     def sync_after_reload(self) -> None:  # noqa: B027
         """Refresh host mirrors after reload_weights. Default no-op."""
         pass
+
+    def prepare_moe_experts(
+        self, layer_idx: int, topk_ids: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Remap expert ids onto compact slots, or None to leave ids unchanged."""
+        return None
+
+    def iter_moe_expert_waves(
+        self,
+        layer_idx: int,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]] | None:
+        """Yield (slot_ids, weights) per wave. None leaves ids unchanged."""
+        return None
+
+    def finish_moe_experts(self, layer_idx: int) -> None:  # noqa: B027
+        """Release held compact slots after the MoE kernel."""
+        return
+
+    def speculate_moe_experts(
+        self, layer_idx: int, hidden_states: torch.Tensor
+    ) -> None:  # noqa: B027
+        """Prefetch next-layer experts from hidden. Default no-op."""
+        return
 
 
 class NoopOffloader(BaseOffloader):

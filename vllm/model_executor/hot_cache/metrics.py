@@ -25,11 +25,34 @@ class HotCacheMetrics:
     hc_warm_models: int = 0
     hc_warm_bytes: int = 0
     hc_kv_discards_on_switch: int = 0
+    hc_expert_hits: int = 0
+    hc_expert_misses: int = 0
+    hc_spec_issued: int = 0
+    hc_expert_waves: int = 0
+    hc_h2d_expert_ms: float = 0.0
+    hc_unique_experts_prefill: int = 0
+    hc_compact_slots: int = 0
+    hc_hits_cold_pagecache: int = 0
 
     @property
     def hc_hit_rate(self) -> float:
         total = self.hc_hits + self.hc_misses
         return self.hc_hits / total if total else 0.0
+
+    @property
+    def hc_expert_hit_rate(self) -> float:
+        total = self.hc_expert_hits + self.hc_expert_misses
+        return self.hc_expert_hits / total if total else 0.0
+
+    def merge_expert(self, other: object) -> None:
+        self.hc_expert_hits = getattr(other, "hc_expert_hits", 0)
+        self.hc_expert_misses = getattr(other, "hc_expert_misses", 0)
+        self.hc_spec_issued = getattr(other, "hc_spec_issued", 0)
+        self.hc_spec_bytes = getattr(other, "hc_spec_bytes", self.hc_spec_bytes)
+        self.hc_expert_waves = getattr(other, "hc_expert_waves", 0)
+        self.hc_h2d_expert_ms = getattr(other, "hc_h2d_expert_ms", 0.0)
+        self.hc_unique_experts_prefill = getattr(other, "hc_unique_experts_prefill", 0)
+        self.hc_hits_cold_pagecache = getattr(other, "hc_hits_cold_pagecache", 0)
 
     def as_dict(self) -> dict[str, float | int]:
         return {
@@ -49,6 +72,15 @@ class HotCacheMetrics:
             "hc_warm_models": self.hc_warm_models,
             "hc_warm_bytes": self.hc_warm_bytes,
             "hc_kv_discards_on_switch": self.hc_kv_discards_on_switch,
+            "hc_expert_hits": self.hc_expert_hits,
+            "hc_expert_misses": self.hc_expert_misses,
+            "hc_expert_hit_rate": self.hc_expert_hit_rate,
+            "hc_spec_issued": self.hc_spec_issued,
+            "hc_expert_waves": self.hc_expert_waves,
+            "hc_h2d_expert_ms": self.hc_h2d_expert_ms,
+            "hc_unique_experts_prefill": self.hc_unique_experts_prefill,
+            "hc_compact_slots": self.hc_compact_slots,
+            "hc_hits_cold_pagecache": self.hc_hits_cold_pagecache,
         }
 
     def log(self) -> None:

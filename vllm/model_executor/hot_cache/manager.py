@@ -5,7 +5,7 @@
 import hashlib
 import time
 from collections.abc import Generator
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 
 import torch
@@ -19,6 +19,13 @@ from vllm.model_executor.hot_cache.budget import (
     GiB,
     host_total_bytes,
     plan_memory,
+)
+from vllm.model_executor.hot_cache.cold import ColdStore
+from vllm.model_executor.hot_cache.expert_cache import (
+    ExpertCache,
+    LayerExpertHost,
+    compute_expert_slots,
+    is_unquant_expert_params,
 )
 from vllm.model_executor.hot_cache.hooks import install_layer_hooks
 from vllm.model_executor.hot_cache.metrics import HotCacheMetrics
@@ -40,6 +47,7 @@ from vllm.model_executor.hot_cache.units import (
     get_param,
     param_nbytes,
 )
+from vllm.model_executor.hot_cache.usage import load_usage, save_usage
 from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
 
 logger = init_logger(__name__)
@@ -69,6 +77,9 @@ class HotCacheOffloader(BaseOffloader):
         else:
             self._pin = cfg.pin_memory
         self._initialized = False
+        self.expert_cache: ExpertCache | None = None
+        self._moe_gates: dict[int, nn.Module] = {}
+        self._overflow_keep: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     def default_model_id(self) -> str:
@@ -137,16 +148,31 @@ class HotCacheOffloader(BaseOffloader):
                 DEFAULT_HOT_BUDGET_GB,
             )
 
+        moe_units = [u for u in self.units if u.id.kind == UnitKind.MOE_EXPERTS]
+        compact_s = self._decide_compact_slots(moe_units)
+        if compact_s is not None:
+            gpu_units = [u for u in self.units if u.id.kind != UnitKind.MOE_EXPERTS]
+            extra_warm = sum(u.nbytes for u in moe_units)
+            reserved = compact_s * _moe_row_nbytes(moe_units[0])
+        else:
+            gpu_units = self.units
+            extra_warm = 0
+            reserved = 0
+
         plan = plan_memory(
             self.cfg,
-            self.units,
+            gpu_units,
             self.trunk_units,
             gpu_total,
             host_total_bytes(),
+            extra_warm_bytes=extra_warm,
+            reserved_hot_bytes=reserved,
         )
         self.window_slots = plan.window_slots
         self.stream_slots = plan.stream_slots
-        self._apply_retention(plan.dedicated_unit_ids, plan.stream_unit_ids)
+        self._apply_retention_for(
+            gpu_units, plan.dedicated_unit_ids, plan.stream_unit_ids
+        )
         self.store = WarmStore(plan.warm_budget_bytes, self._pin)
         for unit in self.units:
             self.store.put(unit)
@@ -162,13 +188,13 @@ class HotCacheOffloader(BaseOffloader):
         device = self._infer_device()
         self.pool = HotCachePool(device)
         for idx in plan.dedicated_unit_ids:
-            self.pool.allocate_dedicated(self.units[idx])
-        stream_units = [self.units[i] for i in plan.stream_unit_ids]
+            self.pool.allocate_dedicated(gpu_units[idx])
+        stream_units = [gpu_units[i] for i in plan.stream_unit_ids]
         self.pool.allocate_stream(stream_units, self.stream_slots)
         for j, idx in enumerate(plan.stream_unit_ids):
             slot = j % self.stream_slots if self.stream_slots else 0
-            self.pool.assign_stream(self.units[idx], slot)
-        for unit in self.units:
+            self.pool.assign_stream(gpu_units[idx], slot)
+        for unit in gpu_units:
             for name, buf in unit.gpu_buffers.items():
                 try:
                     param = get_param(unit.module, name)
@@ -177,20 +203,22 @@ class HotCacheOffloader(BaseOffloader):
                 param.data = buf
 
         self.engine = PrefetchEngine()
+        if compact_s is not None:
+            self._install_expert_cache(moe_units, compact_s, device)
         self.metrics.hc_dedicated = len(plan.dedicated_unit_ids)
         for idx in plan.dedicated_unit_ids:
-            unit = self.units[idx]
+            unit = gpu_units[idx]
             self.engine.start_h2d(unit, pin_memory=self._pin)
             self.metrics.hc_h2d_bytes += unit.nbytes
         if plan.dedicated_unit_ids:
             self.engine.sync_prev_onload()
             for idx in plan.dedicated_unit_ids:
-                self.units[idx].resident = True
-                self.units[idx].inflight = False
+                gpu_units[idx].resident = True
+                gpu_units[idx].inflight = False
         initial = min(self.stream_slots, len(plan.stream_unit_ids))
         for j in range(initial):
             idx = plan.stream_unit_ids[j]
-            unit = self.units[idx]
+            unit = gpu_units[idx]
             slot = j % self.stream_slots
             self.engine.start_h2d(unit, pin_memory=self._pin)
             self.last_filled[slot] = unit.id
@@ -204,7 +232,8 @@ class HotCacheOffloader(BaseOffloader):
         logger.info(
             "[HotCache] plan floor=%.3fGiB hot=%.3fGiB warm=%.3fGiB "
             "dedicated=%d/%d stream=%d S=%d pool=%.3fGiB "
-            "h2d_per_tok=%.3fGiB ceil_tok_s=%.2f saved=%.3fGiB pin=%s",
+            "h2d_per_tok=%.3fGiB ceil_tok_s=%.2f saved=%.3fGiB pin=%s "
+            "compact_S=%s",
             plan.floor_bytes / GiB,
             plan.hot_budget_bytes / GiB,
             plan.warm_budget_bytes / GiB,
@@ -217,6 +246,7 @@ class HotCacheOffloader(BaseOffloader):
             ceil,
             saved / GiB,
             self._pin,
+            compact_s if compact_s is not None else "-",
         )
         self.registry.warm_budget_bytes = plan.warm_budget_bytes
         self.registry.max_models = max(self.cfg.max_models, 1)
@@ -231,6 +261,7 @@ class HotCacheOffloader(BaseOffloader):
     def join_after_forward(self) -> None:
         if self.engine is not None:
             self.engine.join_after_forward(self.units)
+        self._flush_usage()
 
     def prepare_for_reload(self) -> None:
         if not self._initialized or not self.units:
@@ -256,16 +287,24 @@ class HotCacheOffloader(BaseOffloader):
                     continue
                 param.data = buf
         self.last_filled.clear()
+        if self.expert_cache is not None:
+            self.expert_cache.invalidate()
         for unit in self.units:
-            if unit.dedicated:
+            if unit.dedicated and not self._is_compact_moe(unit):
                 self.engine.start_h2d(unit, pin_memory=self._pin)
-        dedicated = [u for u in self.units if u.dedicated]
+        dedicated = [
+            u for u in self.units if u.dedicated and not self._is_compact_moe(u)
+        ]
         if dedicated:
             self.engine.sync_prev_onload()
             for unit in dedicated:
                 unit.resident = True
                 unit.inflight = False
-        stream_ids = [i for i, u in enumerate(self.units) if not u.dedicated]
+        stream_ids = [
+            i
+            for i, u in enumerate(self.units)
+            if not u.dedicated and not self._is_compact_moe(u)
+        ]
         initial = min(self.stream_slots, len(stream_ids))
         for j in range(initial):
             idx = stream_ids[j]
@@ -275,10 +314,21 @@ class HotCacheOffloader(BaseOffloader):
             self.last_filled[slot] = unit.id
 
     def _apply_retention(self, dedicated_ids: list[int], stream_ids: list[int]) -> None:
-        dedicated_set = set(dedicated_ids)
-        for i, unit in enumerate(self.units):
-            unit.dedicated = i in dedicated_set
-        self._stream_index = {idx: j for j, idx in enumerate(stream_ids)}
+        self._apply_retention_for(self.units, dedicated_ids, stream_ids)
+
+    def _apply_retention_for(
+        self,
+        gpu_units: list[CacheUnit],
+        dedicated_ids: list[int],
+        stream_ids: list[int],
+    ) -> None:
+        dedicated_set = {id(gpu_units[i]) for i in dedicated_ids}
+        for unit in self.units:
+            unit.dedicated = id(unit) in dedicated_set
+        self_idx = {id(u): i for i, u in enumerate(self.units)}
+        self._stream_index = {
+            self_idx[id(gpu_units[idx])]: j for j, idx in enumerate(stream_ids)
+        }
 
     def _next_prefetch_idx(self, last_idx: int) -> int:
         n = len(self.units)
@@ -300,6 +350,8 @@ class HotCacheOffloader(BaseOffloader):
             if idx >= len(self.units):
                 continue
             unit = self.units[idx]
+            if self._is_compact_moe(unit):
+                continue
             if not unit.dedicated:
                 self.engine.wait(unit)
             self.policy.touch(unit.id.key)
@@ -308,6 +360,8 @@ class HotCacheOffloader(BaseOffloader):
         if not self._initialized or self.engine is None or not self.units:
             return
         unit = self.units[layer_idx % len(self.units)]
+        if self._is_compact_moe(unit):
+            return
         if unit.dedicated:
             self.metrics.hc_hits += 1
             return
@@ -394,7 +448,10 @@ class HotCacheOffloader(BaseOffloader):
         if vllm_config is None:
             return
         if getattr(vllm_config.parallel_config, "enable_eplb", False):
-            raise ValueError("Hot-cache is incompatible with --enable-eplb (Phase 1).")
+            raise ValueError(
+                "Hot-cache is incompatible with --enable-eplb "
+                "(EPLB + compact expert cache)."
+            )
         if self.cfg.enforce_sleep_incompatible and getattr(
             vllm_config.model_config, "enable_sleep_mode", False
         ):
@@ -416,6 +473,8 @@ class HotCacheOffloader(BaseOffloader):
         nbytes = self._h2d_resident(resident)
         if self.engine is not None:
             torch.cuda.current_stream().wait_stream(self.engine.copy_stream)
+        if self.expert_cache is not None:
+            self.expert_cache.invalidate()
         self.registry.set_active(model_id)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.metrics.hc_promotes += 1
@@ -482,9 +541,7 @@ class HotCacheOffloader(BaseOffloader):
         if not self.cfg.multi_model or not self._initialized:
             return
         hf_cfg = getattr(model_config, "hf_config", None)
-        hf_key = (
-            architecture_key_from_hf_config(hf_cfg) if hf_cfg is not None else None
-        )
+        hf_key = architecture_key_from_hf_config(hf_cfg) if hf_cfg is not None else None
         if hf_key is not None:
             self.registry.check_hf_key(hf_key)
         if self.registry.architecture_key is None:
@@ -617,9 +674,12 @@ class HotCacheOffloader(BaseOffloader):
         )
         with stream_ctx:
             for unit, host_map in zip(self.units, resident.unit_host):
+                for name, host in host_map.items():
+                    unit.cpu_storage[name] = host
+                if self._is_compact_moe(unit):
+                    continue
                 for name, gpu in unit.gpu_buffers.items():
                     host = host_map[name]
-                    unit.cpu_storage[name] = host
                     gpu.copy_(host, non_blocking=True)
                     nbytes += param_nbytes(host)
             for unit, host_map in zip(self.trunk_units, resident.trunk_host):
@@ -637,8 +697,9 @@ class HotCacheOffloader(BaseOffloader):
                     param = get_param(unit.module, name)
                 except AttributeError:
                     continue
+                src = unit.cpu_storage.get(name, param)
                 h.update(
-                    f"{unit.id.name}.{name}|{tuple(param.shape)}|{param.dtype}".encode()
+                    f"{unit.id.name}.{name}|{tuple(src.shape)}|{src.dtype}".encode()
                 )
         return h.hexdigest()
 
@@ -649,12 +710,282 @@ class HotCacheOffloader(BaseOffloader):
         if self.store is not None:
             self.store.release_bytes(nbytes)
 
+    def prepare_moe_experts(
+        self, layer_idx: int, topk_ids: torch.Tensor
+    ) -> torch.Tensor | None:
+        if self.expert_cache is None:
+            return None
+        try:
+            out = self.expert_cache.prepare_moe_experts(layer_idx, topk_ids)
+        except OverflowError:
+            return None
+        self.metrics.merge_expert(self.expert_cache.metrics)
+        return out
+
+    def iter_moe_expert_waves(
+        self,
+        layer_idx: int,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]] | None:
+        if self.expert_cache is None:
+            return None
+        waves = list(self.expert_cache.iter_waves(layer_idx, topk_ids, topk_weights))
+        pending = self.expert_cache._pending_overflow
+        if pending is not None:
+            tmp_w13, tmp_w2 = pending
+            # Keep refs until finish_moe_experts syncs the compute stream.
+            self._overflow_keep = pending
+            self._bind_moe_expert_weights(tmp_w13, tmp_w2)
+            self.expert_cache._pending_overflow = None
+        self.metrics.merge_expert(self.expert_cache.metrics)
+        return waves
+
+    def finish_moe_experts(self, layer_idx: int) -> None:
+        if self.expert_cache is not None:
+            self.expert_cache.release()
+            if getattr(self, "_overflow_keep", None) is not None:
+                # Kernel may still be reading temp tables; sync before drop.
+                if torch.cuda.is_available():
+                    torch.cuda.current_stream().synchronize()
+                self._overflow_keep = None
+            # Restore static compact tables after overflow gather.
+            self._bind_moe_expert_weights(
+                self.expert_cache.w13_static, self.expert_cache.w2_static
+            )
+            self.metrics.merge_expert(self.expert_cache.metrics)
+
+    def _bind_moe_expert_weights(
+        self, w13: torch.Tensor, w2: torch.Tensor
+    ) -> None:
+        if self.expert_cache is not None:
+            self.expert_cache.w13_hot = w13
+            self.expert_cache.w2_hot = w2
+        for unit in self.units:
+            if unit.id.kind != UnitKind.MOE_EXPERTS:
+                continue
+            for name in unit.param_names:
+                if name.endswith("w13_weight"):
+                    unit.gpu_buffers[name] = w13
+                    with suppress(AttributeError):
+                        get_param(unit.module, name).data = w13
+                elif name.endswith("w2_weight"):
+                    unit.gpu_buffers[name] = w2
+                    with suppress(AttributeError):
+                        get_param(unit.module, name).data = w2
+
+    def speculate_moe_experts(
+        self, layer_idx: int, hidden_states: torch.Tensor
+    ) -> None:
+        cache = self.expert_cache
+        n = self.cfg.lookahead_n
+        if cache is None or n <= 0:
+            return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        if cache.metrics.hc_unique_experts_prefill > cache.S / 2:
+            return
+        nxt = layer_idx + 1
+        gate = self._moe_gates.get(nxt)
+        if gate is None or nxt not in cache.layers:
+            return
+        hs = hidden_states
+        if hs.dim() == 3:
+            hs = hs.reshape(-1, hs.shape[-1])
+        try:
+            with torch.no_grad():
+                logits = gate(hs)
+                if isinstance(logits, (tuple, list)):
+                    logits = logits[0]
+                k = min(n, int(logits.shape[-1]))
+                _, ids = torch.topk(logits, k, dim=-1)
+            cache.prefetch_speculative(nxt, cache.unique_experts(ids))
+            self.metrics.merge_expert(cache.metrics)
+        except Exception:
+            return
+
+    def _is_compact_moe(self, unit: CacheUnit) -> bool:
+        return self.expert_cache is not None and unit.id.kind == UnitKind.MOE_EXPERTS
+
+    def _decide_compact_slots(self, moe_units: list[CacheUnit]) -> int | None:
+        if not moe_units:
+            return None
+        first = moe_units[0]
+        if not is_unquant_expert_params(first.param_names):
+            if self.cfg.expert_slots > 0 and self.cfg.fallback == "error":
+                raise ValueError(
+                    "compact expert cache supports UnquantizedFusedMoEMethod only"
+                )
+            return None
+        try:
+            w13_n = next(n for n in first.param_names if n.endswith("w13_weight"))
+            w2_n = next(n for n in first.param_names if n.endswith("w2_weight"))
+            w13 = get_param(first.module, w13_n).data
+            w2 = get_param(first.module, w2_n).data
+        except (StopIteration, AttributeError):
+            return None
+        e = int(w13.shape[0])
+        bpe = int(w13[0].nbytes + w2[0].nbytes)
+        top_k = _infer_top_k(first.module)
+        hot = int((self.cfg.hot_budget_gb or DEFAULT_HOT_BUDGET_GB) * GiB)
+        s = compute_expert_slots(
+            expert_slots=self.cfg.expert_slots,
+            hot_budget_bytes=hot,
+            bytes_per_expert=bpe,
+            top_k=top_k,
+            num_experts=e,
+            num_moe_layers=len(moe_units),
+        )
+        if self.cfg.expert_slots <= 0:
+            return None
+        if s <= 0:
+            if self.cfg.fallback == "error":
+                raise ValueError("compact expert cache S=0")
+            logger.info("[HotCache] compact experts fallback to bank (S=0)")
+            return None
+        return s
+
+    def _install_expert_cache(
+        self, moe_units: list[CacheUnit], slot_count: int, device: torch.device
+    ) -> None:
+        first = moe_units[0]
+        w13_n = next(n for n in first.param_names if n.endswith("w13_weight"))
+        w2_n = next(n for n in first.param_names if n.endswith("w2_weight"))
+        w13_host = first.cpu_storage[w13_n]
+        w2_host = first.cpu_storage[w2_n]
+        w13_hot = torch.empty(
+            (slot_count, *w13_host.shape[1:]),
+            dtype=w13_host.dtype,
+            device=device,
+        )
+        w2_hot = torch.empty(
+            (slot_count, *w2_host.shape[1:]),
+            dtype=w2_host.dtype,
+            device=device,
+        )
+        layers: dict[int, LayerExpertHost] = {}
+        for unit in moe_units:
+            u_w13 = next(n for n in unit.param_names if n.endswith("w13_weight"))
+            u_w2 = next(n for n in unit.param_names if n.endswith("w2_weight"))
+            layers[unit.id.layer_idx] = LayerExpertHost(
+                layer_idx=unit.id.layer_idx,
+                w13_host=unit.cpu_storage[u_w13],
+                w2_host=unit.cpu_storage[u_w2],
+                w13_name=u_w13,
+                w2_name=u_w2,
+            )
+            unit.gpu_buffers[u_w13] = w13_hot
+            unit.gpu_buffers[u_w2] = w2_hot
+            get_param(unit.module, u_w13).data = w13_hot
+            get_param(unit.module, u_w2).data = w2_hot
+        stream = self.engine.copy_stream if self.engine is not None else None
+        self.expert_cache = ExpertCache(
+            slot_count=slot_count,
+            num_experts=int(w13_host.shape[0]),
+            w13_hot=w13_hot,
+            w2_hot=w2_hot,
+            layers=layers,
+            copy_stream=stream,
+            wave_on_overflow=self.cfg.wave_on_overflow,
+            io_depth=self.cfg.io_depth,
+        )
+        self.metrics.hc_compact_slots = slot_count
+        if self.pool is not None:
+            self.pool.total_bytes += param_nbytes(w13_hot) + param_nbytes(w2_hot)
+        self._index_moe_gates()
+        if self.cfg.cold_dir:
+            cold = ColdStore(
+                self.cfg.cold_dir,
+                self.default_model_id or "default",
+                self._pin,
+            )
+            for layer_idx, host in layers.items():
+                cold.dump_layer(layer_idx, host.w13_host, host.w2_host)
+            self.expert_cache.cold = cold
+        if self.cfg.usage_path:
+            loaded = self.expert_cache.warm_from_usage(load_usage(self.cfg.usage_path))
+            logger.info(
+                "[HotCache] usage warm loaded=%d from %s",
+                loaded,
+                self.cfg.usage_path,
+            )
+        logger.info(
+            "[HotCache] compact experts S=%d E=%d layers=%d table=%.3fGiB",
+            slot_count,
+            int(w13_host.shape[0]),
+            len(layers),
+            (param_nbytes(w13_hot) + param_nbytes(w2_hot)) / GiB,
+        )
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+
+            vcfg = get_current_vllm_config_or_none()
+            if vcfg is not None and not getattr(
+                vcfg.model_config, "enforce_eager", False
+            ):
+                logger.warning(
+                    "[HotCache] compact experts: use --enforce-eager for correct "
+                    "decode; CUDA graphs can capture while leaving expert H2D "
+                    "out of the replay path (wrong outputs)."
+                )
+        except Exception:
+            pass
+
+    def _index_moe_gates(self) -> None:
+        self._moe_gates = {}
+        for i, mod in enumerate(self.layer_modules):
+            gate = _find_router_gate(mod)
+            if gate is not None:
+                self._moe_gates[i] = gate
+
+    def _flush_usage(self) -> None:
+        if not self.cfg.usage_path or self.expert_cache is None:
+            return
+        save_usage(
+            self.cfg.usage_path,
+            self.expert_cache.usage_records(self.default_model_id),
+        )
+
 
 def get_hot_cache() -> HotCacheOffloader | None:
     from vllm.model_executor.offloader.base import get_offloader
 
     off = get_offloader()
     return off if isinstance(off, HotCacheOffloader) else None
+
+
+def _moe_row_nbytes(unit: CacheUnit) -> int:
+    w13_n = next(n for n in unit.param_names if n.endswith("w13_weight"))
+    w2_n = next(n for n in unit.param_names if n.endswith("w2_weight"))
+    w13 = get_param(unit.module, w13_n).data
+    w2 = get_param(unit.module, w2_n).data
+    return int(w13[0].nbytes + w2[0].nbytes)
+
+
+def _find_router_gate(module: nn.Module) -> nn.Module | None:
+    for attr in ("mlp", "block_sparse_moe", "moe"):
+        sub = getattr(module, attr, None)
+        if sub is None:
+            continue
+        gate = getattr(sub, "gate", None)
+        if gate is not None:
+            return gate
+        router = getattr(sub, "router", None)
+        if router is not None:
+            inner = getattr(router, "gate", None)
+            return inner if inner is not None else router
+    return None
+
+
+def _infer_top_k(module: nn.Module) -> int:
+    for m in module.modules():
+        cfg = getattr(m, "moe_config", None)
+        if cfg is not None:
+            return int(getattr(cfg, "experts_per_token", 0) or 0)
+        top_k = getattr(m, "top_k", None)
+        if isinstance(top_k, int) and top_k > 0:
+            return top_k
+    return 0
 
 
 def _host_nbytes(maps: list[dict[str, torch.Tensor]]) -> int:

@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Compact expert-slot cache (WARP ecache). GPU tables are [S, …] not [E, …]."""
+
+from __future__ import annotations
+
+import enum
+import threading
+import time
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+
+import torch
+
+from vllm.model_executor.hot_cache.policies.lfru import LFRUPolicy
+
+
+class SlotState(enum.IntEnum):
+    EMPTY = 0
+    READY = 1
+    INFLIGHT = 2
+    FAILED = 3
+
+
+@dataclass
+class ExpertSlot:
+    expert_id: int = -1
+    layer_idx: int = -1
+    hits: int = 0
+    last_tick: int = 0
+    pin_gen: int = 0
+    fresh: bool = False
+    state: SlotState = SlotState.EMPTY
+    held: bool = False
+
+
+def compute_expert_slots(
+    *,
+    expert_slots: int,
+    hot_budget_bytes: int,
+    bytes_per_expert: int,
+    top_k: int,
+    num_experts: int,
+    num_moe_layers: int,
+) -> int:
+    """Return S, or 0 when auto cannot meet the WARP minimum."""
+    if bytes_per_expert <= 0 or num_experts <= 0:
+        return 0
+    cap = num_experts * max(num_moe_layers, 1)
+    if expert_slots > 0:
+        return max(1, min(expert_slots, cap))
+    if hot_budget_bytes <= 0:
+        return 0
+    s = hot_budget_bytes // bytes_per_expert
+    min_s = max(top_k * 2, 1)
+    if s < min_s:
+        return 0
+    return min(s, cap)
+
+
+def split_expert_waves(
+    unique_experts: Sequence[int], slot_count: int
+) -> list[list[int]]:
+    """Chunk unique expert ids into groups of size S."""
+    if slot_count <= 0:
+        raise ValueError("slot_count must be > 0")
+    ids = list(unique_experts)
+    if not ids:
+        return [[]]
+    return [ids[i : i + slot_count] for i in range(0, len(ids), slot_count)]
+
+
+def remap_topk_ids(
+    topk_ids: torch.Tensor, expert_to_slot: torch.Tensor
+) -> torch.Tensor:
+    """Replace expert ids with slot ids. ``expert_to_slot`` is int32[E]."""
+    return expert_to_slot[topk_ids.long()]
+
+
+@dataclass
+class ExpertCacheMetrics:
+    hc_expert_hits: int = 0
+    hc_expert_misses: int = 0
+    hc_spec_issued: int = 0
+    hc_spec_bytes: int = 0
+    hc_expert_waves: int = 0
+    hc_h2d_expert_ms: float = 0.0
+    hc_unique_experts_prefill: int = 0
+    hc_h2d_bytes: int = 0
+    hc_hits_cold_pagecache: int = 0
+
+    @property
+    def hc_expert_hit_rate(self) -> float:
+        total = self.hc_expert_hits + self.hc_expert_misses
+        return self.hc_expert_hits / total if total else 0.0
+
+
+@dataclass
+class LayerExpertHost:
+    layer_idx: int
+    w13_host: torch.Tensor
+    w2_host: torch.Tensor
+    w13_name: str
+    w2_name: str
+
+
+class ExpertCache:
+    """Global compact [S] tables shared by every MoE layer."""
+
+    def __init__(
+        self,
+        *,
+        slot_count: int,
+        num_experts: int,
+        w13_hot: torch.Tensor,
+        w2_hot: torch.Tensor,
+        layers: dict[int, LayerExpertHost],
+        copy_stream: torch.cuda.Stream | None = None,
+        wave_on_overflow: bool = True,
+        io_depth: int = 2,
+    ):
+        if slot_count <= 0:
+            raise ValueError("slot_count must be > 0")
+        if w13_hot.shape[0] != slot_count or w2_hot.shape[0] != slot_count:
+            raise ValueError("compact tables must have dim0 == slot_count")
+        self.S = slot_count
+        self.E = num_experts
+        self.w13_hot = w13_hot
+        self.w2_hot = w2_hot
+        self.w13_static = w13_hot
+        self.w2_static = w2_hot
+        self.layers = layers
+        self.copy_stream = copy_stream
+        self.wave_on_overflow = wave_on_overflow
+        self.io_depth = max(io_depth, 1)
+        self.slots: list[ExpertSlot] = [ExpertSlot() for _ in range(slot_count)]
+        self._key_to_slot: dict[tuple[int, int], int] = {}
+        self._lock = threading.Lock()
+        self._policy = LFRUPolicy(sample=16)
+        self.metrics = ExpertCacheMetrics()
+        self.pin_gen = 0
+        self._held: set[int] = set()
+        self.bytes_per_expert = int(w13_hot[0].nbytes + w2_hot[0].nbytes)
+        self.usage_hits: dict[tuple[int, int], int] = {}
+        self.cold = None
+        self._pending_overflow: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._key_to_slot.clear()
+            self._held.clear()
+            for slot in self.slots:
+                slot.expert_id = -1
+                slot.layer_idx = -1
+                slot.state = SlotState.EMPTY
+                slot.held = False
+                slot.pin_gen = 0
+
+    def unique_experts(self, topk_ids: torch.Tensor) -> list[int]:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return list(range(min(self.S, self.E)))
+        ids = torch.unique(topk_ids)
+        out: list[int] = []
+        for e in ids.tolist():
+            ei = int(e)
+            if 0 <= ei < self.E:
+                out.append(ei)
+        return out
+
+    def prepare_moe_experts(
+        self, layer_idx: int, topk_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Load the batch union and return slot ids. Raises if U > S."""
+        unique = self.unique_experts(topk_ids)
+        self.metrics.hc_unique_experts_prefill = len(unique)
+        if len(unique) > self.S:
+            if not self.wave_on_overflow:
+                raise ValueError(
+                    f"unique experts U={len(unique)} exceeds compact slots S={self.S}"
+                )
+            raise OverflowError(len(unique))
+        mapping = self._ensure_group(layer_idx, unique)
+        self._hold_slots(list(mapping.values()))
+        return self._remap(topk_ids, mapping)
+
+    def iter_waves(
+        self,
+        layer_idx: int,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if capturing:
+            yield topk_ids.clamp(0, self.S - 1), topk_weights
+            return
+        unique = self.unique_experts(topk_ids)
+        self.metrics.hc_unique_experts_prefill = len(unique)
+        # Always gather the batch union into a dense [U] table for the kernel.
+        # In-slot LFRU remains for residency metrics / future graph-safe paths;
+        # Triton multi-wave accumulate was not bit-identical on GPU.
+        if len(unique) > self.S and not self.wave_on_overflow:
+            raise ValueError(
+                f"unique experts U={len(unique)} exceeds compact slots S={self.S}"
+            )
+        if len(unique) > self.S:
+            self.metrics.hc_expert_waves += 1
+        tmp_w13, tmp_w2, mapping = self.build_overflow_tables(layer_idx, unique)
+        self._pending_overflow = (tmp_w13, tmp_w2)
+        table = torch.full(
+            (self.E,), -1, dtype=topk_ids.dtype, device=topk_ids.device
+        )
+        for e, s in mapping.items():
+            table[e] = s
+        yield table[topk_ids.long()], topk_weights
+
+    def release(self) -> None:
+        with self._lock:
+            for s in self._held:
+                self.slots[s].held = False
+            self._held.clear()
+
+    def build_overflow_tables(
+        self, layer_idx: int, unique: Sequence[int]
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[int, int]]:
+        """Gather U experts into temp GPU tables. Returns (w13, w2, e→slot)."""
+        host = self.layers.get(layer_idx)
+        if host is None:
+            raise KeyError(f"no host experts for layer {layer_idx}")
+        u = len(unique)
+        dev = self.w13_hot.device
+        dt = self.w13_hot.dtype
+        tmp_w13 = torch.empty((u, *self.w13_hot.shape[1:]), dtype=dt, device=dev)
+        tmp_w2 = torch.empty((u, *self.w2_hot.shape[1:]), dtype=dt, device=dev)
+        mapping: dict[int, int] = {}
+        for i, e in enumerate(unique):
+            ei = int(e)
+            tmp_w13[i].copy_(host.w13_host[ei])
+            tmp_w2[i].copy_(host.w2_host[ei])
+            mapping[ei] = i
+            self.metrics.hc_expert_misses += 1
+            self.metrics.hc_h2d_bytes += self.bytes_per_expert
+            key = (layer_idx, ei)
+            self.usage_hits[key] = self.usage_hits.get(key, 0) + 1
+        return tmp_w13, tmp_w2, mapping
+
+    def note_speculative(self, n_issued: int, nbytes: int) -> None:
+        self.metrics.hc_spec_issued += n_issued
+        self.metrics.hc_spec_bytes += nbytes
+
+    def prefetch_speculative(self, layer_idx: int, experts: Sequence[int]) -> None:
+        """H2D next-layer experts. Not counted in demand hit rate."""
+        issued = 0
+        for e in experts:
+            key = (layer_idx, int(e))
+            with self._lock:
+                slot_idx = self._key_to_slot.get(key)
+                if (
+                    slot_idx is not None
+                    and self.slots[slot_idx].state == SlotState.READY
+                ):
+                    continue
+            self.ensure_resident(layer_idx, int(e), demand=False)
+            issued += 1
+            if issued >= self.io_depth:
+                break
+        if issued:
+            self.note_speculative(issued, issued * self.bytes_per_expert)
+
+    def warm_from_usage(self, records: Sequence[tuple[int, int, int]]) -> int:
+        """Load hottest (layer, expert, hits) until S is full. Returns loaded."""
+        ranked = sorted(records, key=lambda r: -r[2])
+        loaded = 0
+        for layer_idx, expert_id, hits in ranked:
+            if loaded >= self.S:
+                break
+            if not (0 <= expert_id < self.E) or layer_idx not in self.layers:
+                continue
+            self.usage_hits[(layer_idx, expert_id)] = hits
+            self.ensure_resident(layer_idx, expert_id, demand=False)
+            loaded += 1
+        return loaded
+
+    def usage_records(self, model_id: str = "") -> list[dict[str, int | str | float]]:
+        tick = time.time()
+        out: list[dict[str, int | str | float]] = []
+        for (layer_idx, expert_id), hits in self.usage_hits.items():
+            out.append(
+                {
+                    "model_id": model_id,
+                    "layer": layer_idx,
+                    "expert": expert_id,
+                    "hits": hits,
+                    "last_seen": tick,
+                }
+            )
+        return out
+
+    def _remap(self, topk_ids: torch.Tensor, mapping: dict[int, int]) -> torch.Tensor:
+        # Unmapped experts stay 0; callers must zero their topk_weights (waves).
+        table = torch.zeros(self.E, dtype=topk_ids.dtype, device=topk_ids.device)
+        for e, s in mapping.items():
+            table[e] = int(s)
+        return remap_topk_ids(topk_ids, table)
+
+    def _hold_slots(self, slots: Sequence[int]) -> None:
+        with self._lock:
+            self._held = set(slots)
+            for s in self._held:
+                self.slots[s].held = True
+
+    def _ensure_group(self, layer_idx: int, experts: Sequence[int]) -> dict[int, int]:
+        mapping: dict[int, int] = {}
+        for e in experts:
+            mapping[int(e)] = self.ensure_resident(layer_idx, int(e))
+        return mapping
+
+    def ensure_resident(
+        self, layer_idx: int, expert_id: int, *, demand: bool = True
+    ) -> int:
+        key = (layer_idx, expert_id)
+        with self._lock:
+            slot_idx = self._key_to_slot.get(key)
+            if slot_idx is not None:
+                slot = self.slots[slot_idx]
+                if slot.state == SlotState.READY:
+                    slot.hits += 1
+                    self._policy.touch(key)
+                    if demand:
+                        self.metrics.hc_expert_hits += 1
+                        self.usage_hits[key] = self.usage_hits.get(key, 0) + 1
+                    return slot_idx
+            slot_idx = self._claim_slot(key)
+            self.slots[slot_idx].state = SlotState.INFLIGHT
+            if demand:
+                self.metrics.hc_expert_misses += 1
+                self.usage_hits[key] = self.usage_hits.get(key, 0) + 1
+        t0 = time.perf_counter()
+        self._copy_expert(layer_idx, expert_id, slot_idx)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            slot = self.slots[slot_idx]
+            slot.state = SlotState.READY
+            slot.fresh = True
+            self._policy.touch(key)
+            self.metrics.hc_h2d_expert_ms += elapsed_ms
+            self.metrics.hc_h2d_bytes += self.bytes_per_expert
+        return slot_idx
+
+    def _claim_slot(self, key: tuple[int, int]) -> int:
+        for s, slot in enumerate(self.slots):
+            if slot.state == SlotState.EMPTY:
+                self._install_key(s, key)
+                return s
+        occupied = [
+            (self.slots[s].layer_idx, self.slots[s].expert_id)
+            for s in range(self.S)
+            if self.slots[s].state != SlotState.EMPTY
+        ]
+        protected: set[tuple[int, int]] = set()
+        for s, slot in enumerate(self.slots):
+            if slot.held or slot.state == SlotState.INFLIGHT:
+                protected.add((slot.layer_idx, slot.expert_id))
+        victim_key = self._policy.choose_victim(occupied, protected)
+        if victim_key is None:
+            raise RuntimeError("expert cache: no victim (all slots held/inflight)")
+        slot_idx = self._key_to_slot[victim_key]
+        old = self.slots[slot_idx]
+        self._key_to_slot.pop((old.layer_idx, old.expert_id), None)
+        self._install_key(slot_idx, key)
+        return slot_idx
+
+    def _install_key(self, slot_idx: int, key: tuple[int, int]) -> None:
+        layer_idx, expert_id = key
+        slot = self.slots[slot_idx]
+        slot.layer_idx = layer_idx
+        slot.expert_id = expert_id
+        slot.hits = 0
+        slot.held = False
+        self._key_to_slot[key] = slot_idx
+
+    def _copy_expert(self, layer_idx: int, expert_id: int, slot_idx: int) -> None:
+        host = self.layers.get(layer_idx)
+        dst_w13 = self.w13_hot[slot_idx]
+        dst_w2 = self.w2_hot[slot_idx]
+        if host is not None:
+            src_w13 = host.w13_host[expert_id]
+            src_w2 = host.w2_host[expert_id]
+        elif self.cold is not None:
+            src_w13, src_w2 = self.cold.load_expert(layer_idx, expert_id)
+            self.metrics.hc_hits_cold_pagecache += 1
+        else:
+            raise KeyError(f"no host experts for layer {layer_idx}")
+        stream = self.copy_stream
+        if stream is not None and dst_w13.is_cuda:
+            fork = torch.cuda.Event()
+            torch.cuda.current_stream().record_event(fork)
+            stream.wait_event(fork)
+            with torch.cuda.stream(stream):
+                dst_w13.copy_(src_w13, non_blocking=True)
+                dst_w2.copy_(src_w2, non_blocking=True)
+            torch.cuda.current_stream().wait_stream(stream)
+        else:
+            dst_w13.copy_(src_w13)
+            dst_w2.copy_(src_w2)
+
+
+def bytes_per_expert(w13: torch.Tensor, w2: torch.Tensor) -> int:
+    return int(w13[0].nbytes + w2[0].nbytes)
+
+
+def is_unquant_expert_params(param_names: Sequence[str]) -> bool:
+    has_w13 = any(n.endswith("w13_weight") for n in param_names)
+    has_w2 = any(n.endswith("w2_weight") for n in param_names)
+    has_scale = any("scale" in n or n.endswith("_zp") for n in param_names)
+    return has_w13 and has_w2 and not has_scale

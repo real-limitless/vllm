@@ -36,6 +36,28 @@ def test_enable_hot_cache_cli_sets_fields():
     assert ea.hot_cache_budget_gb == 8
     assert ea.hot_cache_prefetch_step == 1
     assert ea.hot_cache_retain == "largest"
+    assert ea.hot_cache_expert_slots == 0
+    assert ea.hot_cache_lookahead_n == 0
+
+
+def test_hot_cache_expert_slots_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "x",
+            "--enable-hot-cache",
+            "--hot-cache-expert-slots",
+            "8",
+            "--hot-cache-lookahead-n",
+            "0",
+            "--hot-cache-fallback",
+            "error",
+        ]
+    )
+    ea = EngineArgs.from_cli_args(args)
+    assert ea.hot_cache_expert_slots == 8
+    assert ea.hot_cache_fallback == "error"
 
 
 def test_hot_cache_multi_model_cli():

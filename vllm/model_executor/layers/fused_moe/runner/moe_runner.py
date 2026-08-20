@@ -600,13 +600,51 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
+            from vllm.model_executor.offloader.base import get_offloader
+
+            off = get_offloader()
+            waves = off.iter_moe_expert_waves(self.layer_id, topk_ids, topk_weights)
+            re = self.routed_experts
+            old_global = re.global_num_experts
+            # Compact tables are [S,…]; kernels must align on S, not model E.
+            has_ec = getattr(off, "expert_cache", None) is not None
+            compact = waves is not None or has_ec
+            if compact and re.w13_weight is not None:
+                re.global_num_experts = int(re.w13_weight.shape[0])
+            try:
+                if waves is None:
+                    remapped = off.prepare_moe_experts(self.layer_id, topk_ids)
+                    if remapped is not None:
+                        topk_ids = remapped
+                        re.global_num_experts = int(re.w13_weight.shape[0])
+                    fused_out = re.forward_modular(
+                        x=hidden_states,
+                        topk_weights=topk_weights,
+                        topk_ids=topk_ids,
+                        shared_experts=self._shared_experts,
+                        shared_experts_input=shared_experts_input,
+                    )
+                else:
+                    fused_out = None
+                    n_waves = len(waves)
+                    for i, (slot_ids, wave_weights) in enumerate(waves):
+                        part = re.forward_modular(
+                            x=hidden_states,
+                            topk_weights=wave_weights,
+                            topk_ids=slot_ids,
+                            shared_experts=self._shared_experts if i == 0 else None,
+                            shared_experts_input=(
+                                shared_experts_input if i == 0 else None
+                            ),
+                        )
+                        if fused_out is None:
+                            fused_out = part if n_waves == 1 else part.clone()
+                        else:
+                            fused_out.add_(part)
+            finally:
+                re.global_num_experts = old_global
+            off.finish_moe_experts(self.layer_id)
+            off.speculate_moe_experts(self.layer_id, hidden_states)
 
         self._maybe_apply_shared_experts(
             shared_experts_input,
