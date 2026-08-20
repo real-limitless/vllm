@@ -282,6 +282,10 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # Phase 2 hot-cache: exclusive GPU owner for this step.
+    hot_cache_model_id: str | None = None
+    hot_cache_kv_discard: bool = False
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

@@ -10,6 +10,7 @@ from vllm.config.offload import (
     PrefetchOffloadConfig,
     UVAOffloadConfig,
     check_hotcache_sleep_incompatible,
+    parse_hot_cache_model_spec,
 )
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.hot_cache.manager import HotCacheOffloader
@@ -35,6 +36,53 @@ def test_enable_hot_cache_cli_sets_fields():
     assert ea.hot_cache_budget_gb == 8
     assert ea.hot_cache_prefetch_step == 1
     assert ea.hot_cache_retain == "largest"
+
+
+def test_hot_cache_multi_model_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "x",
+            "--enable-hot-cache",
+            "--hot-cache-multi-model",
+            "--hot-cache-max-models",
+            "3",
+            "--hot-cache-model",
+            "llama-b=/tmp/b",
+            "--hot-cache-model",
+            "llama-c=/tmp/c",
+        ]
+    )
+    ea = EngineArgs.from_cli_args(args)
+    assert ea.hot_cache_multi_model is True
+    assert ea.hot_cache_max_models == 3
+    assert ea.hot_cache_models == ["llama-b=/tmp/b", "llama-c=/tmp/c"]
+
+
+def test_parse_hot_cache_model_spec():
+    assert parse_hot_cache_model_spec("a=/models/a") == ("a", "/models/a")
+    with pytest.raises(ValueError, match="id=path"):
+        parse_hot_cache_model_spec("nope")
+
+
+def test_extra_models_enable_multi_and_cap():
+    cfg = OffloadConfig(
+        hotcache=HotCacheConfig(
+            enabled=True,
+            extra_models={"b": "/b"},
+            max_models=4,
+        )
+    )
+    assert cfg.hotcache.multi_model is True
+    with pytest.raises(ValueError, match="max_models"):
+        OffloadConfig(
+            hotcache=HotCacheConfig(
+                enabled=True,
+                extra_models={"a": "p", "b": "q", "c": "r", "d": "s"},
+                max_models=4,
+            )
+        )
 
 
 def test_hot_cache_retain_cli():

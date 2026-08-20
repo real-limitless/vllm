@@ -25,6 +25,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.logger import init_logger
+from vllm.model_executor.hot_cache.schedule import (
+    StickyDwell,
+    canonical_model_id,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsManager,
 )
@@ -190,6 +194,15 @@ class Scheduler(SchedulerInterface):
         # requests skipped in waiting flow due async deps or constraints.
         self.skipped_waiting = create_request_queue(self.policy)
         self.running: list[Request] = []
+        hc_cfg = vllm_config.offload_config.hotcache
+        self._hc_multi_model = bool(hc_cfg.multi_model)
+        self._hc_default_model_id = hc_cfg.default_model_id or ""
+        self._hc_known_ids = set(hc_cfg.extra_models) | {self._hc_default_model_id}
+        self._hc_sticky = StickyDwell(
+            min_dwell_ms=hc_cfg.min_dwell_ms,
+            max_dwell_tokens=hc_cfg.max_dwell_tokens,
+        )
+        self._hc_batch_model_id: str | None = None
 
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
@@ -521,6 +534,32 @@ class Scheduler(SchedulerInterface):
             throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
 
+        hc_batch_model_id: str | None = None
+        hc_kv_discard = False
+        if self._hc_multi_model:
+            now_s = time.monotonic()
+            if self.running:
+                hc_batch_model_id = canonical_model_id(
+                    self.running[0],
+                    self._hc_known_ids,
+                    self._hc_default_model_id,
+                )
+            else:
+                waiting_ids = [
+                    canonical_model_id(r, self._hc_known_ids, self._hc_default_model_id)
+                    for r in (*self.waiting, *self.skipped_waiting)
+                ]
+                picked = self._hc_sticky.pick(waiting_ids, now_s)
+                if (
+                    picked is not None
+                    and self._hc_sticky.active_id is not None
+                    and picked != self._hc_sticky.active_id
+                ):
+                    hc_kv_discard = True
+                    self.reset_prefix_cache()
+                hc_batch_model_id = picked
+            self._hc_batch_model_id = hc_batch_model_id
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -799,6 +838,18 @@ class Scheduler(SchedulerInterface):
                     )
                 ):
                     # Scheduling would exceed max_loras, skip.
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                if (
+                    self._hc_multi_model
+                    and hc_batch_model_id is not None
+                    and canonical_model_id(
+                        request, self._hc_known_ids, self._hc_default_model_id
+                    )
+                    != hc_batch_model_id
+                ):
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -1170,6 +1221,10 @@ class Scheduler(SchedulerInterface):
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        if self._hc_multi_model and hc_batch_model_id is not None:
+            self._hc_sticky.note_scheduled(
+                hc_batch_model_id, time.monotonic(), total_num_scheduled_tokens
+            )
 
         assert token_budget >= 0
         assert input_budget >= 0
@@ -1292,6 +1347,8 @@ class Scheduler(SchedulerInterface):
             partial_tail_offloads=pending_partial_tail_offloads,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
+            hot_cache_model_id=hc_batch_model_id,
+            hot_cache_kv_discard=hc_kv_discard,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

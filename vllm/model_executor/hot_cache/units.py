@@ -36,10 +36,11 @@ class CacheUnitId:
     layer_idx: int
     kind: UnitKind
     name: str
+    model_id: str = ""
 
     @property
-    def key(self) -> tuple[int, str]:
-        return (self.layer_idx, self.kind.value)
+    def key(self) -> tuple[str, int, str]:
+        return (self.model_id, self.layer_idx, self.kind.value)
 
 
 @dataclass

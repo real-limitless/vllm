@@ -366,6 +366,8 @@ class CompletionRequest(OpenAIBaseModel):
         if self.ec_transfer_params:
             # Pass in ec_transfer_params via extra_args
             extra_args["ec_transfer_params"] = self.ec_transfer_params
+        if self.model:
+            extra_args["hot_cache_model_id"] = self.model
         return SamplingParams.from_optional(
             n=self.n,
             presence_penalty=self.presence_penalty,

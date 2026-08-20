@@ -471,6 +471,59 @@ class Worker(WorkerBase):
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.reload_weights(*args, **kwargs)
 
+    def promote_model(self, model_id: str) -> None:
+        from vllm.model_executor.hot_cache.manager import get_hot_cache
+
+        off = get_hot_cache()
+        if off is not None:
+            off.promote(model_id)
+
+    def load_additional_weights(self, model_id: str, model_path: str) -> None:
+        from vllm.model_executor.hot_cache.manager import get_hot_cache
+
+        off = get_hot_cache()
+        if off is None:
+            raise RuntimeError("hot-cache offloader is not active")
+        off.load_additional_weights(
+            model_id,
+            model_path,
+            self.model_runner.get_model(),
+            self.model_config,
+            self.load_config,
+        )
+
+    def hot_cache_snapshot(self) -> dict | None:
+        from vllm.model_executor.hot_cache.manager import get_hot_cache
+
+        off = get_hot_cache()
+        if off is None:
+            return None
+        d = off.metrics.as_dict()
+        d["active"] = off.registry.active_id()
+        d["ids"] = off.registry.ids()
+        d["warm_bytes"] = off.registry.warm_bytes()
+        d["pool_bytes"] = off.pool.total_bytes if off.pool is not None else 0
+        d["num_units"] = len(off.units)
+        sids = []
+        for unit in off.units:
+            for buf in unit.gpu_buffers.values():
+                sids.append(id(buf.untyped_storage()))
+        d["gpu_storage_ids"] = sids
+        return d
+
+    def hot_cache_perturb(self, model_id: str) -> bool:
+        from vllm.model_executor.hot_cache.manager import get_hot_cache
+
+        off = get_hot_cache()
+        if off is None:
+            return False
+        resident = off.registry.get(model_id)
+        for host_map in resident.unit_host:
+            for tensor in host_map.values():
+                tensor.add_(1.0)
+                return True
+        return False
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -1053,6 +1106,19 @@ class Worker(WorkerBase):
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        if (
+            scheduler_output.hot_cache_model_id is not None
+            or scheduler_output.hot_cache_kv_discard
+        ):
+            from vllm.model_executor.hot_cache.manager import get_hot_cache
+
+            off = get_hot_cache()
+            if off is not None:
+                if scheduler_output.hot_cache_model_id is not None:
+                    off.promote(scheduler_output.hot_cache_model_id)
+                if scheduler_output.hot_cache_kv_discard:
+                    off.metrics.hc_kv_discards_on_switch += 1
+
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
             for handle in self._pp_send_work:

@@ -5578,6 +5578,11 @@ class GPUModelRunner(
                 )
 
         get_offloader().post_init()
+        from vllm.model_executor.hot_cache.manager import get_hot_cache
+
+        off = get_hot_cache()
+        if off is not None:
+            off.init_extra_models(self.get_model(), self.model_config, self.load_config)
 
     def _setup_eagle3_aux_hidden_state_outputs(self) -> None:
         if not self.use_aux_hidden_state_outputs:

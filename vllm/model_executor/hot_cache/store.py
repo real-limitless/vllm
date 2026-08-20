@@ -84,3 +84,27 @@ class WarmStore:
 
     def bytes_used(self) -> int:
         return self._used
+
+    def add_bytes(self, nbytes: int) -> None:
+        if self._used + nbytes > self.budget_bytes:
+            raise WarmBudgetExceeded(
+                f"model warm copy would use {self._used + nbytes} bytes, "
+                f"exceeds warm budget {self.budget_bytes} bytes."
+            )
+        self._used += nbytes
+
+    def release_bytes(self, nbytes: int) -> None:
+        self._used = max(0, self._used - nbytes)
+
+    @staticmethod
+    def clone_host(src: torch.Tensor, pin: bool) -> torch.Tensor:
+        host = torch.empty_strided(
+            size=src.size(),
+            stride=src.stride(),
+            dtype=src.dtype,
+            layout=src.layout,
+            device="cpu",
+            pin_memory=pin,
+        )
+        host.copy_(src)
+        return host

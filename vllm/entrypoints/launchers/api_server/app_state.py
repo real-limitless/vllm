@@ -45,7 +45,7 @@ async def init_app_state(
         supported_tasks = FALLBACK_SUPPORTED_TASKS
 
     if args.served_model_name is not None:
-        served_model_names = args.served_model_name
+        served_model_names = list(args.served_model_name)
     else:
         served_model_names = [args.model]
 
@@ -57,6 +57,19 @@ async def init_app_state(
     base_model_paths = [
         BaseModelPath(name=name, model_path=args.model) for name in served_model_names
     ]
+    for spec in getattr(args, "hot_cache_models", None) or []:
+        from vllm.config.offload import parse_hot_cache_model_spec
+
+        extra_id, extra_path = parse_hot_cache_model_spec(spec)
+        extra = BaseModelPath(name=extra_id, model_path=extra_path)
+        replaced = False
+        for i, path in enumerate(base_model_paths):
+            if path.name == extra_id:
+                base_model_paths[i] = extra
+                replaced = True
+                break
+        if not replaced:
+            base_model_paths.append(extra)
 
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats

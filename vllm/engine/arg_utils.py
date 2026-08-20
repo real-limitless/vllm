@@ -544,6 +544,10 @@ class EngineArgs:
     hot_cache_pin_trunk: bool = HotCacheConfig.pin_trunk
     hot_cache_params: set[str] = get_field(HotCacheConfig, "offload_params")
     hot_cache_retain: str = HotCacheConfig.retain
+    hot_cache_multi_model: bool = HotCacheConfig.multi_model
+    hot_cache_max_models: int = HotCacheConfig.max_models
+    hot_cache_models: list[str] | None = None
+    hot_cache_min_dwell_ms: float = HotCacheConfig.min_dwell_ms
     gpu_memory_utilization: float = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     max_num_batched_tokens: int | None = None
@@ -1331,6 +1335,27 @@ class EngineArgs:
         retain_kw = dict(hc_kwargs["retain"])
         retain_kw["dest"] = "hot_cache_retain"
         offload_group.add_argument("--hot-cache-retain", **retain_kw)
+        multi_kw = dict(hc_kwargs["multi_model"])
+        multi_kw["dest"] = "hot_cache_multi_model"
+        offload_group.add_argument("--hot-cache-multi-model", **multi_kw)
+        max_m_kw = dict(hc_kwargs["max_models"])
+        max_m_kw["dest"] = "hot_cache_max_models"
+        offload_group.add_argument("--hot-cache-max-models", **max_m_kw)
+        dwell_kw = dict(hc_kwargs["min_dwell_ms"])
+        dwell_kw["dest"] = "hot_cache_min_dwell_ms"
+        offload_group.add_argument("--hot-cache-min-dwell-ms", **dwell_kw)
+        offload_group.add_argument(
+            "--hot-cache-model",
+            action="append",
+            dest="hot_cache_models",
+            default=None,
+            metavar="ID=PATH",
+            help=(
+                "Extra same-arch checkpoint to keep in warm RAM "
+                "(repeatable). Requires --enable-hot-cache. "
+                "Different architectures are unsupported."
+            ),
+        )
 
         # Multimodal related configs
         multimodal_kwargs = get_kwargs(MultiModalConfig)
@@ -2528,9 +2553,24 @@ class EngineArgs:
         hc_enabled = bool(self.enable_hot_cache) or bool(
             envs.VLLM_ENABLE_HOT_CACHE_ADAPTER
         )
+        extra_models: dict[str, str] = {}
+        for spec in self.hot_cache_models or []:
+            from vllm.config.offload import parse_hot_cache_model_spec
+
+            mid, path = parse_hot_cache_model_spec(spec)
+            extra_models[mid] = path
+        hc_multi = bool(self.hot_cache_multi_model) or bool(extra_models)
+        if extra_models and not hc_enabled:
+            raise ValueError("--hot-cache-model requires --enable-hot-cache")
         offload_backend = self.offload_backend
         if hc_enabled and offload_backend == "auto":
             offload_backend = "hotcache"
+        default_model_id = ""
+        if self.served_model_name:
+            if isinstance(self.served_model_name, list):
+                default_model_id = self.served_model_name[0]
+            else:
+                default_model_id = self.served_model_name
         offload_config = OffloadConfig(
             offload_backend=offload_backend,
             uva=UVAOffloadConfig(
@@ -2553,6 +2593,11 @@ class EngineArgs:
                 pin_trunk=self.hot_cache_pin_trunk,
                 offload_params=self.hot_cache_params,
                 retain=self.hot_cache_retain,  # type: ignore[arg-type]
+                multi_model=hc_multi,
+                max_models=self.hot_cache_max_models,
+                min_dwell_ms=self.hot_cache_min_dwell_ms,
+                extra_models=extra_models,
+                default_model_id=default_model_id,
             ),
         )
 

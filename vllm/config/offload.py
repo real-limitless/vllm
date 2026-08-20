@@ -13,6 +13,7 @@ OffloadBackend = Literal["auto", "uva", "prefetch", "hotcache"]
 HotCachePolicy = Literal["lfru", "lru"]
 HotCacheGranularity = Literal["layer", "block"]
 HotCacheRetain = Literal["largest", "first", "none"]
+HotCacheMultiModelMode = Literal["whole", "layerwise", "hybrid"]
 
 
 @config
@@ -127,6 +128,33 @@ class HotCacheConfig:
     enforce_sleep_incompatible: bool = True
     """If True, raise when enable_sleep_mode and hotcache are both on."""
 
+    multi_model: bool = False
+    """Serve N same-arch checkpoints from one engine (Phase 2 Tier A)."""
+
+    multi_model_mode: HotCacheMultiModelMode = "whole"
+    """whole: promote all cacheable units of the active model.
+    layerwise: Phase 1 window on the active model.
+    hybrid: whole if the model fits hot_budget, else layerwise.
+    Different architectures are unsupported (Tier B)."""
+
+    max_models: int = 4
+    """Max warm residents including the default --model."""
+
+    promote_timeout_s: float = 60.0
+    """Upper bound for a promote H2D (informational)."""
+
+    min_dwell_ms: float = 50.0
+    """Sticky scheduler: stay on a model at least this long before switching."""
+
+    max_dwell_tokens: int | None = None
+    """Optional token budget before a sticky switch is allowed."""
+
+    extra_models: dict[str, str] = Field(default_factory=dict)
+    """model_id -> checkpoint path for extra same-arch residents."""
+
+    default_model_id: str = ""
+    """Id for the already-loaded --model. Empty uses served_model_name."""
+
 
 @config
 class OffloadConfig:
@@ -189,6 +217,16 @@ class OffloadConfig:
                     f"hotcache.headroom_ratio ({self.hotcache.headroom_ratio}) "
                     "must satisfy 0 < headroom_ratio <= 1."
                 )
+            if self.hotcache.extra_models:
+                self.hotcache.multi_model = True
+            if self.hotcache.multi_model and self.hotcache.max_models < 1:
+                raise ValueError("hotcache.max_models must be >= 1")
+            extra_n = len(self.hotcache.extra_models)
+            if extra_n >= self.hotcache.max_models:
+                raise ValueError(
+                    f"hotcache extra models ({extra_n}) plus the default "
+                    f"exceed max_models={self.hotcache.max_models}"
+                )
         elif self.offload_backend == "uva" and prefetch_active:
             warnings.warn(
                 "Prefetch offload fields are set but offload_backend='uva'. "
@@ -246,3 +284,15 @@ def check_hotcache_sleep_incompatible(
         raise ValueError(
             "Hot-cache is incompatible with --enable-sleep-mode (Phase 4)."
         )
+
+
+def parse_hot_cache_model_spec(spec: str) -> tuple[str, str]:
+    """Parse ``id=path`` from ``--hot-cache-model``."""
+    if "=" not in spec:
+        raise ValueError(f"--hot-cache-model expected id=path, got {spec!r}")
+    model_id, path = spec.split("=", 1)
+    model_id = model_id.strip()
+    path = path.strip()
+    if not model_id or not path:
+        raise ValueError(f"--hot-cache-model expected id=path, got {spec!r}")
+    return model_id, path
