@@ -543,6 +543,7 @@ class EngineArgs:
     hot_cache_prefetch_step: int = HotCacheConfig.prefetch_step
     hot_cache_pin_trunk: bool = HotCacheConfig.pin_trunk
     hot_cache_params: set[str] = get_field(HotCacheConfig, "offload_params")
+    hot_cache_retain: str = HotCacheConfig.retain
     gpu_memory_utilization: float = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     max_num_batched_tokens: int | None = None
@@ -1327,6 +1328,9 @@ class EngineArgs:
         params_kw = dict(hc_kwargs["offload_params"])
         params_kw["dest"] = "hot_cache_params"
         offload_group.add_argument("--hot-cache-params", **params_kw)
+        retain_kw = dict(hc_kwargs["retain"])
+        retain_kw["dest"] = "hot_cache_retain"
+        offload_group.add_argument("--hot-cache-retain", **retain_kw)
 
         # Multimodal related configs
         multimodal_kwargs = get_kwargs(MultiModalConfig)
@@ -2548,6 +2552,7 @@ class EngineArgs:
                 prefetch_step=self.hot_cache_prefetch_step,
                 pin_trunk=self.hot_cache_pin_trunk,
                 offload_params=self.hot_cache_params,
+                retain=self.hot_cache_retain,  # type: ignore[arg-type]
             ),
         )
 

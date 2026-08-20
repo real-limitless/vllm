@@ -55,6 +55,7 @@ class CacheUnit:
     resident: bool = False
     prefetch_in_capture: bool = False
     event_valid_for_eager: bool = False
+    dedicated: bool = False
 
 
 def segment_match(name: str, token: str) -> bool:

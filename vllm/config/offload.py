@@ -12,6 +12,7 @@ from vllm.config.utils import config
 OffloadBackend = Literal["auto", "uva", "prefetch", "hotcache"]
 HotCachePolicy = Literal["lfru", "lru"]
 HotCacheGranularity = Literal["layer", "block"]
+HotCacheRetain = Literal["largest", "first", "none"]
 
 
 @config
@@ -113,6 +114,12 @@ class HotCacheConfig:
     offload_params: set[str] = Field(default_factory=set)
     """Optional segment whitelist, same matcher as UVA/prefetch.
     Empty = all cacheable units."""
+
+    retain: HotCacheRetain = "largest"
+    """How to pick dedicated GPU slots when hot budget < model.
+    largest: knapsack biggest units first (default).
+    first: retain lowest layer indices.
+    none: Phase 1 ring (no dedicated slots)."""
 
     headroom_ratio: float = 0.75
     """Never plan to use more than this fraction of the allowed device/host budget."""

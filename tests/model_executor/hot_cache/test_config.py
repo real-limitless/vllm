@@ -34,6 +34,22 @@ def test_enable_hot_cache_cli_sets_fields():
     assert ea.enable_hot_cache is True
     assert ea.hot_cache_budget_gb == 8
     assert ea.hot_cache_prefetch_step == 1
+    assert ea.hot_cache_retain == "largest"
+
+
+def test_hot_cache_retain_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "x",
+            "--enable-hot-cache",
+            "--hot-cache-retain",
+            "none",
+        ]
+    )
+    ea = EngineArgs.from_cli_args(args)
+    assert ea.hot_cache_retain == "none"
 
 
 def test_hotcache_plus_uva_raises():

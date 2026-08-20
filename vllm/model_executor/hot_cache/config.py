@@ -6,6 +6,12 @@ from vllm.config.offload import (
     HotCacheConfig,
     HotCacheGranularity,
     HotCachePolicy,
+    HotCacheRetain,
 )
 
-__all__ = ["HotCacheConfig", "HotCacheGranularity", "HotCachePolicy"]
+__all__ = [
+    "HotCacheConfig",
+    "HotCacheGranularity",
+    "HotCachePolicy",
+    "HotCacheRetain",
+]

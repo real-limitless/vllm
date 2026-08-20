@@ -3,15 +3,16 @@
 """Floor / headroom / refuse-below-floor planner. Phase 0 defaults: 8 / 128."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from vllm.config.offload import HotCacheConfig
+from vllm.config.offload import HotCacheConfig, HotCacheRetain
 from vllm.model_executor.hot_cache.units import CacheUnit
 
 GiB = 1024**3
 DEFAULT_HOT_BUDGET_GB = 8.0
 DEFAULT_WARM_BUDGET_GB = 128.0
 WARM_BUDGET_HARD_CAP_GB = 192.0
+PCIE_H2D_BPS = 5.75e9
 
 
 class MemoryPlanError(ValueError):
@@ -30,6 +31,10 @@ class MemoryPlan:
     warm_budget_bytes: int
     window_slots: int
     refused: str | None
+    dedicated_unit_ids: list[int] = field(default_factory=list)
+    stream_unit_ids: list[int] = field(default_factory=list)
+    stream_slots: int = 0
+    h2d_bytes_per_token: int = 0
 
 
 def host_total_bytes() -> int:
@@ -94,6 +99,10 @@ def plan_memory(
         window = min(num_units, max(cfg.prefetch_step + 1, hot // unit_bytes_max))
     window = max(window, 1)
 
+    dedicated_ids, stream_ids, stream_slots, h2d = plan_retention(
+        units, hot, cfg.prefetch_step, cfg.retain, window
+    )
+
     return MemoryPlan(
         trunk_bytes=trunk_bytes,
         unit_bytes_max=unit_bytes_max,
@@ -105,4 +114,58 @@ def plan_memory(
         warm_budget_bytes=warm,
         window_slots=window,
         refused=None,
+        dedicated_unit_ids=dedicated_ids,
+        stream_unit_ids=stream_ids,
+        stream_slots=stream_slots,
+        h2d_bytes_per_token=h2d,
     )
+
+
+def plan_retention(
+    units: list[CacheUnit],
+    hot_budget_bytes: int,
+    prefetch_step: int,
+    retain: HotCacheRetain,
+    window_slots: int,
+) -> tuple[list[int], list[int], int, int]:
+    """Pick dedicated vs stream units.
+
+    Returns dedicated indices, stream indices, stream slot count S,
+    and H2D bytes per decode token after warmup.
+    """
+    n = len(units)
+    if n == 0:
+        return [], [], 0, 0
+
+    if retain == "none":
+        h2d = 0 if window_slots >= n else sum(u.nbytes for u in units)
+        return [], list(range(n)), window_slots, h2d
+
+    total = sum(u.nbytes for u in units)
+    if total <= hot_budget_bytes:
+        return list(range(n)), [], 0, 0
+
+    stream_need = prefetch_step + 1
+    if retain == "largest":
+        order = sorted(range(n), key=lambda i: (-units[i].nbytes, i))
+    else:
+        order = list(range(n))
+
+    dedicated: set[int] = set()
+    dedicated_bytes = 0
+    for idx in order:
+        remaining = [i for i in range(n) if i not in dedicated and i != idx]
+        if not remaining:
+            if dedicated_bytes + units[idx].nbytes <= hot_budget_bytes:
+                dedicated.add(idx)
+            break
+        reserved = stream_need * max(units[i].nbytes for i in remaining)
+        if dedicated_bytes + units[idx].nbytes + reserved <= hot_budget_bytes:
+            dedicated.add(idx)
+            dedicated_bytes += units[idx].nbytes
+
+    stream_ids = [i for i in range(n) if i not in dedicated]
+    if not stream_ids:
+        return sorted(dedicated), [], 0, 0
+    h2d = sum(units[i].nbytes for i in stream_ids)
+    return sorted(dedicated), stream_ids, stream_need, h2d

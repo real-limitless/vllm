@@ -11,6 +11,7 @@ from vllm.config.offload import HotCacheConfig
 from vllm.logger import init_logger
 from vllm.model_executor.hot_cache.budget import (
     DEFAULT_HOT_BUDGET_GB,
+    PCIE_H2D_BPS,
     GiB,
     host_total_bytes,
     plan_memory,
@@ -49,6 +50,8 @@ class HotCacheOffloader(BaseOffloader):
         self.metrics = HotCacheMetrics()
         self.last_filled: dict[int, CacheUnitId] = {}
         self.window_slots = 0
+        self.stream_slots = 0
+        self._stream_index: dict[int, int] = {}
         self._wait_groups: dict[int, list[int]] = {}
         if cfg.pin_memory is None:
             self._pin = should_pin_memory()
@@ -88,10 +91,7 @@ class HotCacheOffloader(BaseOffloader):
                 self._wait_groups[wait_idx] = cacheable_indices
 
                 def _next(last: int = last_idx) -> int:
-                    n = len(self.units)
-                    if n == 0:
-                        return last
-                    return (last + self.cfg.prefetch_step) % n
+                    return self._next_prefetch_idx(last)
 
                 install_layer_hooks(module, wait_idx, _next)
         return modules
@@ -128,6 +128,8 @@ class HotCacheOffloader(BaseOffloader):
             host_total_bytes(),
         )
         self.window_slots = plan.window_slots
+        self.stream_slots = plan.stream_slots
+        self._apply_retention(plan.dedicated_unit_ids, plan.stream_unit_ids)
         self.store = WarmStore(plan.warm_budget_bytes, self._pin)
         for unit in self.units:
             self.store.put(unit)
@@ -141,10 +143,15 @@ class HotCacheOffloader(BaseOffloader):
             torch.cuda.empty_cache()
 
         device = self._infer_device()
-        self.pool = HotCachePool(self.units, self.window_slots, device)
-        for idx, unit in enumerate(self.units):
-            slot = idx % self.window_slots
-            self.pool.assign(unit, slot)
+        self.pool = HotCachePool(device)
+        for idx in plan.dedicated_unit_ids:
+            self.pool.allocate_dedicated(self.units[idx])
+        stream_units = [self.units[i] for i in plan.stream_unit_ids]
+        self.pool.allocate_stream(stream_units, self.stream_slots)
+        for j, idx in enumerate(plan.stream_unit_ids):
+            slot = j % self.stream_slots if self.stream_slots else 0
+            self.pool.assign_stream(self.units[idx], slot)
+        for unit in self.units:
             for name, buf in unit.gpu_buffers.items():
                 try:
                     param = get_param(unit.module, name)
@@ -153,24 +160,44 @@ class HotCacheOffloader(BaseOffloader):
                 param.data = buf
 
         self.engine = PrefetchEngine()
-        initial = min(self.window_slots, len(self.units))
-        for i in range(initial):
-            self.engine.start_h2d(self.units[i], pin_memory=self._pin)
-            self.last_filled[i % self.window_slots] = self.units[i].id
+        self.metrics.hc_dedicated = len(plan.dedicated_unit_ids)
+        for idx in plan.dedicated_unit_ids:
+            unit = self.units[idx]
+            self.engine.start_h2d(unit, pin_memory=self._pin)
+            self.metrics.hc_h2d_bytes += unit.nbytes
+        if plan.dedicated_unit_ids:
+            self.engine.sync_prev_onload()
+            for idx in plan.dedicated_unit_ids:
+                self.units[idx].resident = True
+                self.units[idx].inflight = False
+        initial = min(self.stream_slots, len(plan.stream_unit_ids))
+        for j in range(initial):
+            idx = plan.stream_unit_ids[j]
+            unit = self.units[idx]
+            slot = j % self.stream_slots
+            self.engine.start_h2d(unit, pin_memory=self._pin)
+            self.last_filled[slot] = unit.id
             self.metrics.hc_misses += 1
-            self.metrics.hc_h2d_bytes += self.units[i].nbytes
+            self.metrics.hc_h2d_bytes += unit.nbytes
+            self.metrics.hc_stream_h2d_bytes += unit.nbytes
 
         saved = sum(u.nbytes for u in self.units) - self.pool.total_bytes
+        h2d = plan.h2d_bytes_per_token
+        ceil = PCIE_H2D_BPS / h2d if h2d else float("inf")
         logger.info(
-            "[HotCache] plan floor=%.3fGiB hot=%.3fGiB warm=%.3fGiB W=%d "
-            "trunk=%.3fGiB units=%d pool=%.3fGiB saved=%.3fGiB pin=%s",
+            "[HotCache] plan floor=%.3fGiB hot=%.3fGiB warm=%.3fGiB "
+            "dedicated=%d/%d stream=%d S=%d pool=%.3fGiB "
+            "h2d_per_tok=%.3fGiB ceil_tok_s=%.2f saved=%.3fGiB pin=%s",
             plan.floor_bytes / GiB,
             plan.hot_budget_bytes / GiB,
             plan.warm_budget_bytes / GiB,
-            plan.window_slots,
-            plan.trunk_bytes / GiB,
+            len(plan.dedicated_unit_ids),
             plan.num_units,
+            len(plan.stream_unit_ids),
+            plan.stream_slots,
             self.pool.total_bytes / GiB,
+            h2d / GiB,
+            ceil,
             saved / GiB,
             self._pin,
         )
@@ -208,10 +235,42 @@ class HotCacheOffloader(BaseOffloader):
                     continue
                 param.data = buf
         self.last_filled.clear()
-        initial = min(self.window_slots, len(self.units))
-        for i in range(initial):
-            self.engine.start_h2d(self.units[i], pin_memory=self._pin)
-            self.last_filled[i % self.window_slots] = self.units[i].id
+        for unit in self.units:
+            if unit.dedicated:
+                self.engine.start_h2d(unit, pin_memory=self._pin)
+        dedicated = [u for u in self.units if u.dedicated]
+        if dedicated:
+            self.engine.sync_prev_onload()
+            for unit in dedicated:
+                unit.resident = True
+                unit.inflight = False
+        stream_ids = [i for i, u in enumerate(self.units) if not u.dedicated]
+        initial = min(self.stream_slots, len(stream_ids))
+        for j in range(initial):
+            idx = stream_ids[j]
+            unit = self.units[idx]
+            slot = j % self.stream_slots
+            self.engine.start_h2d(unit, pin_memory=self._pin)
+            self.last_filled[slot] = unit.id
+
+    def _apply_retention(self, dedicated_ids: list[int], stream_ids: list[int]) -> None:
+        dedicated_set = set(dedicated_ids)
+        for i, unit in enumerate(self.units):
+            unit.dedicated = i in dedicated_set
+        self._stream_index = {idx: j for j, idx in enumerate(stream_ids)}
+
+    def _next_prefetch_idx(self, last_idx: int) -> int:
+        n = len(self.units)
+        if n == 0:
+            return last_idx
+        start = (last_idx + self.cfg.prefetch_step) % n
+        if not self._initialized:
+            return start
+        for k in range(n):
+            idx = (start + k) % n
+            if not self.units[idx].dedicated:
+                return idx
+        return start
 
     def _wait_for_layer(self, layer_idx: int) -> None:
         if not self._initialized or self.engine is None:
@@ -220,14 +279,21 @@ class HotCacheOffloader(BaseOffloader):
             if idx >= len(self.units):
                 continue
             unit = self.units[idx]
-            self.engine.wait(unit)
+            if not unit.dedicated:
+                self.engine.wait(unit)
             self.policy.touch(unit.id.key)
 
     def _start_prefetch(self, layer_idx: int) -> None:
         if not self._initialized or self.engine is None or not self.units:
             return
         unit = self.units[layer_idx % len(self.units)]
-        slot = (layer_idx % len(self.units)) % self.window_slots
+        if unit.dedicated:
+            self.metrics.hc_hits += 1
+            return
+        if self.stream_slots <= 0:
+            return
+        unit_idx = layer_idx % len(self.units)
+        slot = self._stream_index.get(unit_idx, unit_idx) % self.stream_slots
         if self.last_filled.get(slot) == unit.id:
             self.metrics.hc_hits += 1
             return
@@ -237,6 +303,7 @@ class HotCacheOffloader(BaseOffloader):
         self.last_filled[slot] = unit.id
         self.metrics.hc_misses += 1
         self.metrics.hc_h2d_bytes += unit.nbytes
+        self.metrics.hc_stream_h2d_bytes += unit.nbytes
 
     def _park_unit_on_cpu(self, unit: CacheUnit) -> None:
         for name in unit.param_names:

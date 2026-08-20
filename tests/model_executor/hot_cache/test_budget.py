@@ -5,7 +5,12 @@ import pytest
 import torch.nn as nn
 
 from vllm.config.offload import HotCacheConfig
-from vllm.model_executor.hot_cache.budget import MemoryPlanError, plan_memory
+from vllm.model_executor.hot_cache.budget import (
+    GiB,
+    MemoryPlanError,
+    plan_memory,
+    plan_retention,
+)
 from vllm.model_executor.hot_cache.units import CacheUnit, CacheUnitId, UnitKind
 
 
@@ -52,3 +57,69 @@ def test_window_covers_all_when_budget_fits():
         host_total_bytes_=512 * 1024**3,
     )
     assert plan.window_slots == 4
+    assert plan.stream_slots == 0
+    assert plan.dedicated_unit_ids == list(range(4))
+    assert plan.h2d_bytes_per_token == 0
+
+
+def test_knapsack_largest_first_8gib():
+    unit = int(0.36 * GiB)
+    units = [_unit(unit) for _ in range(36)]
+    plan = plan_memory(
+        HotCacheConfig(
+            enabled=True, hot_budget_gb=8, prefetch_step=1, retain="largest"
+        ),
+        units,
+        trunk_units=[],
+        gpu_total_bytes=16 * GiB,
+        host_total_bytes_=512 * GiB,
+    )
+    s = plan.stream_slots
+    leftover = plan.hot_budget_bytes - sum(
+        units[i].nbytes for i in plan.dedicated_unit_ids
+    )
+    assert len(plan.dedicated_unit_ids) == 20
+    assert len(plan.stream_unit_ids) == 16
+    assert s == 2
+    assert leftover >= s * unit
+    assert plan.h2d_bytes_per_token == 16 * unit
+    assert plan.h2d_bytes_per_token < 36 * unit
+
+
+def test_w_lt_n_dedicated_reduces_h2d():
+    unit = 256 * 1024**2
+    units = [_unit(unit) for _ in range(8)]
+    plan = plan_memory(
+        HotCacheConfig(
+            enabled=True, hot_budget_gb=1, prefetch_step=1, retain="largest"
+        ),
+        units,
+        trunk_units=[],
+        gpu_total_bytes=16 * GiB,
+        host_total_bytes_=512 * GiB,
+    )
+    assert plan.window_slots < 8
+    assert len(plan.dedicated_unit_ids) > 0
+    assert plan.h2d_bytes_per_token < 8 * unit
+
+
+def test_retain_none_is_phase1_ring():
+    unit = 256 * 1024**2
+    units = [_unit(unit) for _ in range(8)]
+    dedicated, stream, slots, h2d = plan_retention(
+        units, 2 * GiB, prefetch_step=1, retain="none", window_slots=4
+    )
+    assert dedicated == []
+    assert stream == list(range(8))
+    assert slots == 4
+    assert h2d == 8 * unit
+
+
+def test_retain_first_picks_low_indices():
+    units = [_unit(100) for _ in range(4)]
+    dedicated, stream, slots, _h2d = plan_retention(
+        units, 350, prefetch_step=1, retain="first", window_slots=2
+    )
+    assert dedicated == [0]
+    assert stream == [1, 2, 3]
+    assert slots == 2

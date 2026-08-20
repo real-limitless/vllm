@@ -16,6 +16,8 @@ class HotCacheMetrics:
     hc_h2d_bytes: int = 0
     hc_evictions: int = 0
     hc_wait_ms: float = 0.0
+    hc_dedicated: int = 0
+    hc_stream_h2d_bytes: int = 0
 
     @property
     def hc_hit_rate(self) -> float:
@@ -31,14 +33,19 @@ class HotCacheMetrics:
             "hc_evictions": self.hc_evictions,
             "hc_wait_ms": self.hc_wait_ms,
             "hc_hit_rate": self.hc_hit_rate,
+            "hc_dedicated": self.hc_dedicated,
+            "hc_stream_h2d_bytes": self.hc_stream_h2d_bytes,
         }
 
     def log(self) -> None:
         logger.info(
-            "[HotCache] hits=%d misses=%d hit_rate=%.3f h2d_bytes=%d evictions=%d",
+            "[HotCache] hits=%d misses=%d hit_rate=%.3f h2d_bytes=%d "
+            "stream_h2d=%d dedicated=%d evictions=%d",
             self.hc_hits,
             self.hc_misses,
             self.hc_hit_rate,
             self.hc_h2d_bytes,
+            self.hc_stream_h2d_bytes,
+            self.hc_dedicated,
             self.hc_evictions,
         )
