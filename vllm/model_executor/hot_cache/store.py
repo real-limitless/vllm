@@ -36,6 +36,9 @@ class WarmStore:
                 f"exceeds warm budget {self.budget_bytes} bytes."
             )
         for name, src in pending:
+            if src.device.type == "cpu" and (not self.pin or src.is_pinned()):
+                unit.cpu_storage[name] = src
+                continue
             host = torch.empty_strided(
                 size=src.size(),
                 stride=src.stride(),

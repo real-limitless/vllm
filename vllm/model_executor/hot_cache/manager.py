@@ -60,8 +60,9 @@ class HotCacheOffloader(BaseOffloader):
         self,
         modules_generator: Generator[nn.Module, None, None],
     ) -> list[nn.Module]:
-        modules = list(modules_generator)
-        for module in modules:
+        modules: list[nn.Module] = []
+        for module in modules_generator:
+            modules.append(module)
             layer_idx = len(self.layer_modules)
             classified = classify_module(
                 module,
@@ -75,8 +76,11 @@ class HotCacheOffloader(BaseOffloader):
                 if unit.id.kind == UnitKind.TRUNK:
                     self.trunk_units.append(unit)
                 else:
+                    self._park_unit_on_cpu(unit)
                     cacheable_indices.append(len(self.units))
                     self.units.append(unit)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
             self.layer_modules.append(module)
             if cacheable_indices:
                 wait_idx = cacheable_indices[0]
@@ -233,6 +237,26 @@ class HotCacheOffloader(BaseOffloader):
         self.last_filled[slot] = unit.id
         self.metrics.hc_misses += 1
         self.metrics.hc_h2d_bytes += unit.nbytes
+
+    def _park_unit_on_cpu(self, unit: CacheUnit) -> None:
+        for name in unit.param_names:
+            try:
+                param = get_param(unit.module, name)
+            except AttributeError:
+                continue
+            src = param.data
+            if src.device.type == "cpu" and (not self._pin or src.is_pinned()):
+                continue
+            host = torch.empty_strided(
+                size=src.size(),
+                stride=src.stride(),
+                dtype=src.dtype,
+                layout=src.layout,
+                device="cpu",
+                pin_memory=self._pin,
+            )
+            host.copy_(src)
+            param.data = host
 
     def _prune_deleted_params(self) -> None:
         kept: list[CacheUnit] = []
