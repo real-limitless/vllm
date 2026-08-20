@@ -126,6 +126,12 @@ class BaseOffloader(ABC):
         """Prefetch next-layer experts from hidden. Default no-op."""
         return
 
+    def stabilize_moe_output(
+        self, layer_idx: int, fused_out: torch.Tensor
+    ) -> torch.Tensor:
+        """Return ``fused_out``, optionally via a static buffer for CUDA graphs."""
+        return fused_out
+
 
 class NoopOffloader(BaseOffloader):
     """No-op offloader that returns modules as-is without any offloading."""

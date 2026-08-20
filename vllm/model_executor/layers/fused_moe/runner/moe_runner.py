@@ -641,6 +641,8 @@ class MoERunner(MoERunnerInterface):
                             fused_out = part if n_waves == 1 else part.clone()
                         else:
                             fused_out.add_(part)
+                if compact and fused_out is not None:
+                    fused_out = off.stabilize_moe_output(self.layer_id, fused_out)
             finally:
                 re.global_num_experts = old_global
             off.finish_moe_experts(self.layer_id)

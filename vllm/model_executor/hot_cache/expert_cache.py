@@ -156,9 +156,21 @@ class ExpertCache:
                 slot.held = False
                 slot.pin_gen = 0
 
-    def unique_experts(self, topk_ids: torch.Tensor) -> list[int]:
+    def _reject_if_capturing(self) -> None:
+        """Compact expert H2D is data-dependent and must not sit inside a CUDA graph.
+
+        Callers configure ``moe_forward`` as a piecewise splitting op and drop
+        FULL cudagraphs so this path runs eagerly every step.
+        """
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-            return list(range(min(self.S, self.E)))
+            raise RuntimeError(
+                "hot-cache compact experts: MoE prepare ran under CUDA graph "
+                "capture. Expert H2D is router-dependent and cannot be replayed. "
+                "moe_forward must be a splitting op and FULL cudagraphs disabled."
+            )
+
+    def unique_experts(self, topk_ids: torch.Tensor) -> list[int]:
+        self._reject_if_capturing()
         ids = torch.unique(topk_ids)
         out: list[int] = []
         for e in ids.tolist():
@@ -189,17 +201,11 @@ class ExpertCache:
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
-        if capturing:
-            yield topk_ids.clamp(0, self.S - 1), topk_weights
-            return
         unique = self.unique_experts(topk_ids)
         self.metrics.hc_unique_experts_prefill = len(unique)
         # Always gather the batch union into a dense [U] table for the kernel.
-        # In-slot LFRU remains for residency metrics / future graph-safe paths;
         # Triton multi-wave accumulate was not bit-identical on GPU.
+        # MoE runs outside FULL cudagraphs (splitting op); oneshot rebind is OK.
         if len(unique) > self.S and not self.wave_on_overflow:
             raise ValueError(
                 f"unique experts U={len(unique)} exceeds compact slots S={self.S}"

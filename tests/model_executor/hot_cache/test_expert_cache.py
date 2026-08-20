@@ -149,6 +149,34 @@ def test_oneshot_gather_always():
     assert torch.equal(wave_w, weights)
 
 
+def test_compact_rejects_cuda_graph_capture(monkeypatch):
+    cache = _cache(s=2, e=4)
+    topk = torch.tensor([[0, 1]], dtype=torch.int32)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    try:
+        cache.unique_experts(topk)
+        raised = False
+    except RuntimeError as e:
+        raised = True
+        assert "CUDA graph" in str(e) or "splitting op" in str(e)
+    assert raised
+
+
+def test_stabilize_moe_output_reuses_storage():
+    from vllm.config.offload import HotCacheConfig
+    from vllm.model_executor.hot_cache.manager import HotCacheOffloader
+
+    off = HotCacheOffloader(HotCacheConfig(expert_slots=4))
+    off.expert_cache = object()
+    off._moe_out_max_tokens = 32
+    a = torch.randn(4, 8)
+    b = off.stabilize_moe_output(0, a)
+    c = off.stabilize_moe_output(0, torch.randn(4, 8))
+    assert b.data_ptr() == c.data_ptr() == off._moe_out_bufs[0].data_ptr()
+    assert b.shape == (4, 8)
+
+
 def test_overflow_counts_wave_when_u_gt_s():
     cache = _cache(s=2, e=6)
     topk = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)

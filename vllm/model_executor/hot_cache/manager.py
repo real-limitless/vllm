@@ -78,8 +78,15 @@ class HotCacheOffloader(BaseOffloader):
             self._pin = cfg.pin_memory
         self._initialized = False
         self.expert_cache: ExpertCache | None = None
+        self._compact_cudagraphs_configured = False
+        # expert_slots>0 enables compact MoE; configure graphs before model wrap.
+        if cfg.expert_slots > 0:
+            self._configure_compact_cudagraphs()
         self._moe_gates: dict[int, nn.Module] = {}
         self._overflow_keep: tuple[torch.Tensor, torch.Tensor] | None = None
+        # Per-layer static MoE outputs so piecewise CUDA graphs see stable addrs.
+        self._moe_out_bufs: dict[int, torch.Tensor] = {}
+        self._moe_out_max_tokens = 0
 
     @property
     def default_model_id(self) -> str:
@@ -755,6 +762,55 @@ class HotCacheOffloader(BaseOffloader):
             )
             self.metrics.merge_expert(self.expert_cache.metrics)
 
+    def stabilize_moe_output(
+        self, layer_idx: int, fused_out: torch.Tensor
+    ) -> torch.Tensor:
+        """Copy MoE output into a static buffer (stable data_ptr for cudagraphs).
+
+        Piecewise CUDA graphs that consume MoE output capture the tensor address
+        at capture time. Returning a fresh allocation each call leaves those
+        graphs reading stale memory on replay.
+        """
+        if self.expert_cache is None:
+            return fused_out
+        if fused_out.dim() != 2:
+            return fused_out
+        n_tok, hidden = int(fused_out.shape[0]), int(fused_out.shape[1])
+        max_tok = max(self._moe_out_max_tokens, n_tok)
+        buf = self._moe_out_bufs.get(layer_idx)
+        if (
+            buf is None
+            or buf.shape[0] < max_tok
+            or buf.shape[1] != hidden
+            or buf.dtype != fused_out.dtype
+            or buf.device != fused_out.device
+        ):
+            buf = torch.empty(
+                (max_tok, hidden),
+                dtype=fused_out.dtype,
+                device=fused_out.device,
+            )
+            self._moe_out_bufs[layer_idx] = buf
+            self._moe_out_max_tokens = max_tok
+        view = buf[:n_tok]
+        view.copy_(fused_out)
+        return view
+
+    def _infer_moe_out_max_tokens(self) -> int:
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+
+            vcfg = get_current_vllm_config_or_none()
+            if vcfg is None:
+                return 8192
+            sched = vcfg.scheduler_config
+            n = int(getattr(sched, "max_num_batched_tokens", 0) or 0)
+            if n <= 0:
+                n = int(getattr(sched, "max_model_len", 0) or 0)
+            return max(n, 8192)
+        except Exception:
+            return 8192
+
     def _bind_moe_expert_weights(
         self, w13: torch.Tensor, w2: torch.Tensor
     ) -> None:
@@ -890,6 +946,8 @@ class HotCacheOffloader(BaseOffloader):
             io_depth=self.cfg.io_depth,
         )
         self.metrics.hc_compact_slots = slot_count
+        self._moe_out_bufs.clear()
+        self._moe_out_max_tokens = self._infer_moe_out_max_tokens()
         if self.pool is not None:
             self.pool.total_bytes += param_nbytes(w13_hot) + param_nbytes(w2_hot)
         self._index_moe_gates()
@@ -916,20 +974,63 @@ class HotCacheOffloader(BaseOffloader):
             len(layers),
             (param_nbytes(w13_hot) + param_nbytes(w2_hot)) / GiB,
         )
+        self._configure_compact_cudagraphs()
+
+    def _configure_compact_cudagraphs(self) -> None:
+        """Keep compact MoE prepare eager: split on moe_forward, drop FULL CG.
+
+        Expert H2D is router-dependent. FULL cudagraphs capture Python once and
+        replay stale weights. Piecewise mode leaves splitting ops outside the
+        captured pieces so H2D + remap run every step.
+
+        Call early (offloader create when ``expert_slots>0``) so FULL
+        CUDAGraphWrapper is not installed, and again at install if needed.
+        """
         try:
-            from vllm.config import get_current_vllm_config_or_none
+            from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
 
             vcfg = get_current_vllm_config_or_none()
-            if vcfg is not None and not getattr(
-                vcfg.model_config, "enforce_eager", False
+            if vcfg is None:
+                return
+            cc = vcfg.compilation_config
+            moe_ops = ("vllm::moe_forward", "vllm::moe_forward_shared")
+            # Do not replace None: set_splitting_ops_for_v1 owns the default
+            # attention list. Only append once that list exists.
+            if cc.splitting_ops is not None:
+                for op in moe_ops:
+                    if op not in cc.splitting_ops:
+                        cc.splitting_ops.append(op)
+            mode = cc.cudagraph_mode
+            if (
+                mode is not None
+                and mode != CUDAGraphMode.NONE
+                and mode.has_full_cudagraphs()
             ):
-                logger.warning(
-                    "[HotCache] compact experts: use --enforce-eager for correct "
-                    "decode; CUDA graphs can capture while leaving expert H2D "
-                    "out of the replay path (wrong outputs)."
+                old = mode
+                cc.cudagraph_mode = CUDAGraphMode.PIECEWISE
+                logger.info(
+                    "[HotCache] compact experts: cudagraph_mode %s -> "
+                    "PIECEWISE; moe_forward split so expert H2D runs every step",
+                    old,
                 )
+            elif (
+                not self._compact_cudagraphs_configured
+                and mode is not None
+                and mode != CUDAGraphMode.NONE
+            ):
+                logger.info(
+                    "[HotCache] compact experts: moe_forward is a splitting op "
+                    "(cudagraph_mode=%s)",
+                    mode,
+                )
+            if cc.splitting_ops is not None and all(
+                op in cc.splitting_ops for op in moe_ops
+            ):
+                self._compact_cudagraphs_configured = True
         except Exception:
-            pass
+            logger.exception(
+                "[HotCache] compact experts: failed to configure cudagraph split"
+            )
 
     def _index_moe_gates(self) -> None:
         self._moe_gates = {}
