@@ -42,7 +42,7 @@ from .lora import LoRAConfig
 from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
-from .offload import OffloadConfig
+from .offload import OffloadConfig, check_hotcache_sleep_incompatible
 from .parallel import ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
@@ -2529,6 +2529,15 @@ class VllmConfig:
                 "to schedule a multiple of block_size tokens even if they are "
                 "in the middle of a mm input"
             )
+
+    @model_validator(mode="after")
+    def validate_hotcache_sleep_incompatible(self) -> "VllmConfig":
+        if self.model_config is None:
+            return self
+        check_hotcache_sleep_incompatible(
+            self.offload_config, self.model_config.enable_sleep_mode
+        )
+        return self
 
     @model_validator(mode="after")
     def validate_nvfp4_kv_cache_with_mla(self) -> "VllmConfig":

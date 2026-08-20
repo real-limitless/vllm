@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from dataclasses import dataclass
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+@dataclass
+class HotCacheMetrics:
+    hc_hits: int = 0
+    hc_misses: int = 0
+    hc_spec_bytes: int = 0
+    hc_h2d_bytes: int = 0
+    hc_evictions: int = 0
+    hc_wait_ms: float = 0.0
+
+    @property
+    def hc_hit_rate(self) -> float:
+        total = self.hc_hits + self.hc_misses
+        return self.hc_hits / total if total else 0.0
+
+    def as_dict(self) -> dict[str, float | int]:
+        return {
+            "hc_hits": self.hc_hits,
+            "hc_misses": self.hc_misses,
+            "hc_spec_bytes": self.hc_spec_bytes,
+            "hc_h2d_bytes": self.hc_h2d_bytes,
+            "hc_evictions": self.hc_evictions,
+            "hc_wait_ms": self.hc_wait_ms,
+            "hc_hit_rate": self.hc_hit_rate,
+        }
+
+    def log(self) -> None:
+        logger.info(
+            "[HotCache] hits=%d misses=%d hit_rate=%.3f h2d_bytes=%d evictions=%d",
+            self.hc_hits,
+            self.hc_misses,
+            self.hc_hit_rate,
+            self.hc_h2d_bytes,
+            self.hc_evictions,
+        )

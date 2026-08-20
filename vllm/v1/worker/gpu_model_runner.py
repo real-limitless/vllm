@@ -5687,6 +5687,7 @@ class GPUModelRunner(
 
         # begin loading weights
         logger.info_once("Reloading weights inplace...")
+        get_offloader().prepare_for_reload()
         if is_checkpoint_format:
             # load weights from checkpoint/ original model format
             initialize_layerwise_reload(model)
@@ -5722,6 +5723,7 @@ class GPUModelRunner(
                     weights_not_loaded,
                 )
 
+        get_offloader().sync_after_reload()
         self.reset_encoder_cache()
         self.reset_mm_cache()
 

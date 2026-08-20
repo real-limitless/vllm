@@ -92,6 +92,14 @@ class BaseOffloader(ABC):
         """Start layer prefetch. Override in subclasses."""
         pass
 
+    def prepare_for_reload(self) -> None:  # noqa: B027
+        """Rebind params so inplace reload writes host copies. Default no-op."""
+        pass
+
+    def sync_after_reload(self) -> None:  # noqa: B027
+        """Refresh host mirrors after reload_weights. Default no-op."""
+        pass
+
 
 class NoopOffloader(BaseOffloader):
     """No-op offloader that returns modules as-is without any offloading."""
@@ -127,8 +135,9 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
     """Create an offloader based on the offload configuration.
 
     Uses the explicit ``offload_backend`` selector.  When set to ``"auto"``,
-    selects prefetch if ``offload_group_size > 0``, UVA if
-    ``cpu_offload_gb > 0``, otherwise noop.
+    selects hotcache if enabled (or ``VLLM_ENABLE_HOT_CACHE_ADAPTER``),
+    prefetch if ``offload_group_size > 0``, UVA if ``cpu_offload_gb > 0``,
+    otherwise noop.
     """
     from vllm.model_executor.offloader.prefetch import PrefetchOffloader
     from vllm.model_executor.offloader.uva import UVAOffloader
@@ -136,15 +145,22 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
     backend = offload_config.offload_backend
     uva = offload_config.uva
     prefetch = offload_config.prefetch
+    hotcache = offload_config.hotcache
 
     if backend == "auto":
-        if prefetch.offload_group_size > 0:
+        if hotcache.enabled or envs.VLLM_ENABLE_HOT_CACHE_ADAPTER:
+            backend = "hotcache"
+        elif prefetch.offload_group_size > 0:
             backend = "prefetch"
         elif uva.cpu_offload_gb > 0:
             backend = "uva"
         else:
             return NoopOffloader()
 
+    if backend == "hotcache":
+        from vllm.model_executor.hot_cache.manager import HotCacheOffloader
+
+        return HotCacheOffloader(hotcache)
     if backend == "prefetch":
         return PrefetchOffloader(
             group_size=prefetch.offload_group_size,
@@ -153,10 +169,9 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
             offload_params=prefetch.offload_params,
             mode="cpu",
         )
-    elif backend == "uva":
+    if backend == "uva":
         return UVAOffloader(
             cpu_offload_max_bytes=int(uva.cpu_offload_gb * 1024**3),
             cpu_offload_params=uva.cpu_offload_params,
         )
-    else:
-        return NoopOffloader()
+    return NoopOffloader()

@@ -9,7 +9,9 @@ from pydantic import Field, model_validator
 
 from vllm.config.utils import config
 
-OffloadBackend = Literal["auto", "uva", "prefetch"]
+OffloadBackend = Literal["auto", "uva", "prefetch", "hotcache"]
+HotCachePolicy = Literal["lfru", "lru"]
+HotCacheGranularity = Literal["layer", "block"]
 
 
 @config
@@ -77,15 +79,60 @@ class PrefetchOffloadConfig:
 
 
 @config
+class HotCacheConfig:
+    """Configuration for the graph-safe layerwise hot-cache offloader."""
+
+    enabled: bool = False
+    """Master switch. Also implied by VLLM_ENABLE_HOT_CACHE_ADAPTER=1
+    when offload_backend is auto."""
+
+    hot_budget_gb: float = 0
+    """Max VRAM for the cacheable weight working set, GiB.
+    0 = auto. Phase 0 default on a 16 GB T4 is 8 GiB.
+    Does not include KV, activations, or pinned trunk."""
+
+    warm_budget_gb: float = 0
+    """Max pinned host bytes for WarmStore, GiB. 0 = auto.
+    Phase 0 default is 128 GiB; hard cap 192 GiB. Do not use 0.75*MemTotal."""
+
+    policy: HotCachePolicy = "lfru"
+
+    granularity: HotCacheGranularity = "layer"
+    """layer: one transformer block = one unit.
+    block: split attn vs mlp (or attn vs expert-bank)."""
+
+    prefetch_step: int = 1
+    """How many upcoming units to H2D on the copy stream."""
+
+    pin_trunk: bool = True
+    """Keep attn, norms, router, shared experts, lm_head permanently in VRAM."""
+
+    pin_memory: bool | None = None
+    """None = should_pin_memory(). False forces pageable host copies."""
+
+    offload_params: set[str] = Field(default_factory=set)
+    """Optional segment whitelist, same matcher as UVA/prefetch.
+    Empty = all cacheable units."""
+
+    headroom_ratio: float = 0.75
+    """Never plan to use more than this fraction of the allowed device/host budget."""
+
+    enforce_sleep_incompatible: bool = True
+    """If True, raise when enable_sleep_mode and hotcache are both on."""
+
+
+@config
 class OffloadConfig:
     """Configuration for model weight offloading to reduce GPU memory usage."""
 
     offload_backend: OffloadBackend = "auto"
     """The backend for weight offloading. Options:
     - "auto": Selects based on which sub-config has non-default values
-      (prefetch if offload_group_size > 0, uva if cpu_offload_gb > 0).
+      (hotcache if enabled, prefetch if offload_group_size > 0,
+      uva if cpu_offload_gb > 0).
     - "uva": UVA (Unified Virtual Addressing) zero-copy offloading.
     - "prefetch": Async prefetch with group-based layer offloading.
+    - "hotcache": Layerwise hot cache with pinned warm store.
     """
 
     uva: UVAOffloadConfig = Field(default_factory=UVAOffloadConfig)
@@ -93,6 +140,9 @@ class OffloadConfig:
 
     prefetch: PrefetchOffloadConfig = Field(default_factory=PrefetchOffloadConfig)
     """Parameters for prefetch offloading backend."""
+
+    hotcache: HotCacheConfig = Field(default_factory=HotCacheConfig)
+    """Parameters for hot-cache offloading backend."""
 
     @model_validator(mode="after")
     def validate_offload_config(self) -> "OffloadConfig":
@@ -112,10 +162,27 @@ class OffloadConfig:
                     f" (offload_group_size > 0)"
                 )
 
-        # Warn if both backends have non-default values
         uva_active = self.uva.cpu_offload_gb > 0
         prefetch_active = self.prefetch.offload_group_size > 0
-        if self.offload_backend == "uva" and prefetch_active:
+        hot_active = hotcache_is_active(self)
+
+        if hot_active:
+            if uva_active or prefetch_active:
+                raise ValueError(
+                    "Hot-cache is incompatible with --cpu-offload-gb / "
+                    "prefetch offload."
+                )
+            if self.hotcache.prefetch_step < 1:
+                raise ValueError(
+                    f"hotcache.prefetch_step ({self.hotcache.prefetch_step}) "
+                    "must be >= 1 when hot-cache is enabled."
+                )
+            if not 0 < self.hotcache.headroom_ratio <= 1:
+                raise ValueError(
+                    f"hotcache.headroom_ratio ({self.hotcache.headroom_ratio}) "
+                    "must satisfy 0 < headroom_ratio <= 1."
+                )
+        elif self.offload_backend == "uva" and prefetch_active:
             warnings.warn(
                 "Prefetch offload fields are set but offload_backend='uva'. "
                 "Prefetch settings will be ignored.",
@@ -151,3 +218,24 @@ class OffloadConfig:
         factors = get_hash_factors(self, ignored_factors=set())
         hash_str = hash_factors(factors)
         return hash_str
+
+
+def hotcache_is_active(offload_config: OffloadConfig) -> bool:
+    """Return True when hot-cache is selected or explicitly enabled."""
+    return (
+        offload_config.offload_backend == "hotcache" or offload_config.hotcache.enabled
+    )
+
+
+def check_hotcache_sleep_incompatible(
+    offload_config: OffloadConfig, enable_sleep_mode: bool
+) -> None:
+    """Raise if sleep mode is combined with hot-cache (refused until Phase 4)."""
+    if (
+        hotcache_is_active(offload_config)
+        and offload_config.hotcache.enforce_sleep_incompatible
+        and enable_sleep_mode
+    ):
+        raise ValueError(
+            "Hot-cache is incompatible with --enable-sleep-mode (Phase 4)."
+        )

@@ -44,6 +44,7 @@ from vllm.config import (
     EncoderCacheManagerConfig,
     EPLBConfig,
     FaultToleranceConfig,
+    HotCacheConfig,
     KernelConfig,
     KVEventsConfig,
     KVTransferConfig,
@@ -534,6 +535,14 @@ class EngineArgs:
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
     offload_params: set[str] = get_field(PrefetchOffloadConfig, "offload_params")
+    enable_hot_cache: bool = HotCacheConfig.enabled
+    hot_cache_budget_gb: float = HotCacheConfig.hot_budget_gb
+    hot_cache_warm_budget_gb: float = HotCacheConfig.warm_budget_gb
+    hot_cache_policy: str = HotCacheConfig.policy
+    hot_cache_granularity: str = HotCacheConfig.granularity
+    hot_cache_prefetch_step: int = HotCacheConfig.prefetch_step
+    hot_cache_pin_trunk: bool = HotCacheConfig.pin_trunk
+    hot_cache_params: set[str] = get_field(HotCacheConfig, "offload_params")
     gpu_memory_utilization: float = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     max_num_batched_tokens: int | None = None
@@ -1293,6 +1302,31 @@ class EngineArgs:
         offload_group.add_argument(
             "--offload-params", **prefetch_kwargs["offload_params"]
         )
+        hc_kwargs = get_kwargs(HotCacheConfig)
+        enable_hc = dict(hc_kwargs["enabled"])
+        enable_hc["dest"] = "enable_hot_cache"
+        offload_group.add_argument("--enable-hot-cache", **enable_hc)
+        budget_kw = dict(hc_kwargs["hot_budget_gb"])
+        budget_kw["dest"] = "hot_cache_budget_gb"
+        offload_group.add_argument("--hot-cache-budget-gb", **budget_kw)
+        warm_kw = dict(hc_kwargs["warm_budget_gb"])
+        warm_kw["dest"] = "hot_cache_warm_budget_gb"
+        offload_group.add_argument("--hot-cache-warm-budget-gb", **warm_kw)
+        policy_kw = dict(hc_kwargs["policy"])
+        policy_kw["dest"] = "hot_cache_policy"
+        offload_group.add_argument("--hot-cache-policy", **policy_kw)
+        gran_kw = dict(hc_kwargs["granularity"])
+        gran_kw["dest"] = "hot_cache_granularity"
+        offload_group.add_argument("--hot-cache-granularity", **gran_kw)
+        step_kw = dict(hc_kwargs["prefetch_step"])
+        step_kw["dest"] = "hot_cache_prefetch_step"
+        offload_group.add_argument("--hot-cache-prefetch-step", **step_kw)
+        trunk_kw = dict(hc_kwargs["pin_trunk"])
+        trunk_kw["dest"] = "hot_cache_pin_trunk"
+        offload_group.add_argument("--hot-cache-pin-trunk", **trunk_kw)
+        params_kw = dict(hc_kwargs["offload_params"])
+        params_kw["dest"] = "hot_cache_params"
+        offload_group.add_argument("--hot-cache-params", **params_kw)
 
         # Multimodal related configs
         multimodal_kwargs = get_kwargs(MultiModalConfig)
@@ -2487,8 +2521,14 @@ class EngineArgs:
                 self.max_cudagraph_capture_size
             )
 
+        hc_enabled = bool(self.enable_hot_cache) or bool(
+            envs.VLLM_ENABLE_HOT_CACHE_ADAPTER
+        )
+        offload_backend = self.offload_backend
+        if hc_enabled and offload_backend == "auto":
+            offload_backend = "hotcache"
         offload_config = OffloadConfig(
-            offload_backend=self.offload_backend,
+            offload_backend=offload_backend,
             uva=UVAOffloadConfig(
                 cpu_offload_gb=self.cpu_offload_gb,
                 cpu_offload_params=self.cpu_offload_params,
@@ -2498,6 +2538,16 @@ class EngineArgs:
                 offload_num_in_group=self.offload_num_in_group,
                 offload_prefetch_step=self.offload_prefetch_step,
                 offload_params=self.offload_params,
+            ),
+            hotcache=HotCacheConfig(
+                enabled=hc_enabled,
+                hot_budget_gb=self.hot_cache_budget_gb,
+                warm_budget_gb=self.hot_cache_warm_budget_gb,
+                policy=self.hot_cache_policy,  # type: ignore[arg-type]
+                granularity=self.hot_cache_granularity,  # type: ignore[arg-type]
+                prefetch_step=self.hot_cache_prefetch_step,
+                pin_trunk=self.hot_cache_pin_trunk,
+                offload_params=self.hot_cache_params,
             ),
         )
 
