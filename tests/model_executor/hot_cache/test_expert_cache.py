@@ -317,3 +317,34 @@ def test_cold_overflow_tables_from_spill(tmp_path):
     assert tmp_w13.shape[0] == 4
     assert mapping[3] == 3
     assert cache.metrics.hc_hits_cold_pagecache == 4
+
+
+def test_stream_cold_fused_half_roundtrip(tmp_path):
+    """NVMe half-bank dump (stream-to-cold load path) reloads bit-exact rows."""
+    from vllm.model_executor.hot_cache.cold import ColdStore
+
+    e, inter, h = 4, 3, 5
+    w13 = torch.randn(e, 2 * inter, h)
+    w2 = torch.randn(e, h, inter)
+    cold = ColdStore(str(tmp_path / "stream"), "toy", pin=False)
+    n13 = cold.dump_fused_half(0, "w13", w13)
+    n2 = cold.dump_fused_half(0, "w2", w2)
+    assert n13 == int(w13.nbytes)
+    assert n2 == int(w2.nbytes)
+    assert cold.has_expert(0, 2)
+    got_w13, got_w2 = cold.load_expert(0, 2)
+    torch.testing.assert_close(got_w13, w13[2])
+    torch.testing.assert_close(got_w2, w2[2])
+    cache = ExpertCache(
+        slot_count=2,
+        num_experts=e,
+        w13_hot=torch.zeros(2, 2 * inter, h),
+        w2_hot=torch.zeros(2, h, inter),
+        layers={
+            0: LayerExpertHost(0, None, None, "w13_weight", "w2_weight"),
+        },
+    )
+    cache.cold = cold
+    slot = cache.ensure_resident(0, 2)
+    torch.testing.assert_close(cache.w13_hot[slot], w13[2])
+    torch.testing.assert_close(cache.w2_hot[slot], w2[2])

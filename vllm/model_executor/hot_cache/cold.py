@@ -34,9 +34,6 @@ class ColdStore:
     def expert_path(self, layer_idx: int, expert_id: int) -> Path:
         return self.root / f"L{layer_idx}_E{expert_id}.pt"
 
-    def has_expert(self, layer_idx: int, expert_id: int) -> bool:
-        return self.expert_path(layer_idx, expert_id).is_file()
-
     def dump_expert(
         self, layer_idx: int, expert_id: int, w13: torch.Tensor, w2: torch.Tensor
     ) -> None:
@@ -52,16 +49,58 @@ class ColdStore:
         for e in range(int(w13.shape[0])):
             self.dump_expert(layer_idx, e, w13[e], w2[e])
 
+    def half_path(self, layer_idx: int, expert_id: int, tag: str) -> Path:
+        return self.root / f"L{layer_idx}_E{expert_id}_{tag}.pt"
+
+    def dump_fused_half(self, layer_idx: int, tag: str, bank: torch.Tensor) -> int:
+        """Stream one fused [E,…] bank to per-expert NVMe files; return bytes.
+
+        Used during weight load so host never holds all MoE layers at once.
+        ``tag`` is ``w13`` or ``w2``.
+        """
+        if tag not in ("w13", "w2"):
+            raise ValueError(f"tag must be w13 or w2, got {tag!r}")
+        self.root.mkdir(parents=True, exist_ok=True)
+        bank_c = bank.detach().contiguous()
+        if bank_c.device.type != "cpu":
+            bank_c = bank_c.cpu()
+        freed = 0
+        e_count = int(bank_c.shape[0])
+        for e in range(e_count):
+            # row clone is one expert only (not the full fused storage)
+            row = bank_c[e].contiguous().clone()
+            path = self.half_path(layer_idx, e, tag)
+            torch.save(row, path)
+            freed += int(row.nbytes)
+            del row
+        self.bytes_dumped += freed
+        del bank_c
+        return freed
+
+    def has_expert(self, layer_idx: int, expert_id: int) -> bool:
+        if self.expert_path(layer_idx, expert_id).is_file():
+            return True
+        return (
+            self.half_path(layer_idx, expert_id, "w13").is_file()
+            and self.half_path(layer_idx, expert_id, "w2").is_file()
+        )
+
     def load_expert(
         self, layer_idx: int, expert_id: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
         path = self.expert_path(layer_idx, expert_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"cold expert missing: {path}")
         t0 = time.perf_counter()
-        blob = torch.load(path, map_location="cpu", weights_only=True)
-        w13 = blob["w13"].contiguous()
-        w2 = blob["w2"].contiguous()
+        if path.is_file():
+            blob = torch.load(path, map_location="cpu", weights_only=True)
+            w13 = blob["w13"].contiguous()
+            w2 = blob["w2"].contiguous()
+        else:
+            p13 = self.half_path(layer_idx, expert_id, "w13")
+            p2 = self.half_path(layer_idx, expert_id, "w2")
+            if not p13.is_file() or not p2.is_file():
+                raise FileNotFoundError(f"cold expert missing: {path} or halves")
+            w13 = torch.load(p13, map_location="cpu", weights_only=True).contiguous()
+            w2 = torch.load(p2, map_location="cpu", weights_only=True).contiguous()
         out_w13 = self._stage(w13, which="w13")
         out_w2 = self._stage(w2, which="w2")
         self.loads += 1

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config.offload import (
@@ -14,8 +15,42 @@ from vllm.config.offload import (
 )
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.hot_cache.manager import HotCacheOffloader
+from vllm.model_executor.hot_cache.units import CacheUnit, CacheUnitId, UnitKind
 from vllm.model_executor.offloader.base import create_offloader
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+
+def test_hot_cache_auto_default_on():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--model", "x", "--enable-hot-cache"])
+    ea = EngineArgs.from_cli_args(args)
+    assert ea.hot_cache_auto is True
+
+
+def test_hot_cache_no_auto_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        ["--model", "x", "--enable-hot-cache", "--hot-cache-no-auto"]
+    )
+    ea = EngineArgs.from_cli_args(args)
+    assert ea.hot_cache_auto is False
+
+
+def test_stream_cold_when_auto_and_cold_dir():
+    unit = CacheUnit(
+        id=CacheUnitId(0, UnitKind.MOE_EXPERTS, "e"),
+        module=nn.Linear(2, 2),
+        param_names=["w13_weight"],
+        nbytes=8,
+    )
+    auto_on = HotCacheOffloader(
+        HotCacheConfig(enabled=True, cold_dir="/tmp/c", expert_slots=0)
+    )
+    assert auto_on._should_stream_cold_moe(unit)
+    no_auto = HotCacheOffloader(
+        HotCacheConfig(enabled=True, auto=False, cold_dir="/tmp/c", expert_slots=0)
+    )
+    assert not no_auto._should_stream_cold_moe(unit)
 
 
 def test_enable_hot_cache_cli_sets_fields():

@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HotCacheOffloader: budgeted window + pinned warm store + LFRU metrics."""
 
+import gc
 import hashlib
+import math
 import time
 from collections.abc import Generator
 from contextlib import nullcontext, suppress
@@ -79,23 +81,49 @@ class HotCacheOffloader(BaseOffloader):
         self._initialized = False
         self.expert_cache: ExpertCache | None = None
         self._compact_cudagraphs_configured = False
-        # expert_slots>0 enables compact MoE; configure graphs before model wrap.
-        if cfg.expert_slots > 0:
+        # expert_slots>0 or auto may enable compact MoE; configure graphs early.
+        if cfg.expert_slots > 0 or cfg.auto:
             self._configure_compact_cudagraphs()
         self._moe_gates: dict[int, nn.Module] = {}
         self._overflow_keep: tuple[torch.Tensor, torch.Tensor] | None = None
         # Per-layer static MoE outputs so piecewise CUDA graphs see stable addrs.
         self._moe_out_bufs: dict[int, torch.Tensor] = {}
         self._moe_out_max_tokens = 0
+        # Early ColdStore for stream-to-NVMe during weight load (before post_init).
+        self._stream_cold: ColdStore | None = None
+        self._stream_cold_bytes = 0
+        self._stream_param_to_unit: dict[int, tuple[CacheUnit, str, str]] = {}
+        # Patch process_weights once so stream-cold layers are hydrated 1-at-a-time.
+        self._install_process_weights_patch()
 
     @property
     def default_model_id(self) -> str:
         return self.cfg.default_model_id or ""
 
+    def _should_stream_cold_moe(self, unit: CacheUnit) -> bool:
+        return bool(
+            self.cfg.cold_dir
+            and (self.cfg.expert_slots > 0 or self.cfg.auto)
+            and unit.id.kind == UnitKind.MOE_EXPERTS
+        )
+
+    def _ensure_stream_cold(self) -> ColdStore:
+        if self._stream_cold is None:
+            if not self.cfg.cold_dir:
+                raise RuntimeError("stream cold requires cold_dir")
+            self._stream_cold = ColdStore(
+                self.cfg.cold_dir,
+                self.default_model_id or "default",
+                pin=False,
+            )
+        return self._stream_cold
+
     def wrap_modules(
         self,
         modules_generator: Generator[nn.Module, None, None],
     ) -> list[nn.Module]:
+        # Ensure process_weights patch is live (import order can beat __init__).
+        self._install_process_weights_patch()
         modules: list[nn.Module] = []
         for module in modules_generator:
             modules.append(module)
@@ -115,6 +143,8 @@ class HotCacheOffloader(BaseOffloader):
                     self.trunk_units.append(unit)
                 else:
                     self._park_unit_on_cpu(unit)
+                    if self._should_stream_cold_moe(unit):
+                        self._install_stream_cold_loaders(unit)
                     cacheable_indices.append(len(self.units))
                     self.units.append(unit)
                     if torch.cuda.is_available():
@@ -150,16 +180,26 @@ class HotCacheOffloader(BaseOffloader):
         if torch.cuda.is_available():
             _free, gpu_total = torch.cuda.mem_get_info()
         if not self.cfg.hot_budget_gb:
-            logger.info(
-                "[HotCache] hot_budget_gb=0 (auto); using Phase 0 default %.1f GiB",
-                DEFAULT_HOT_BUDGET_GB,
-            )
+            if self.cfg.auto:
+                logger.info(
+                    "[HotCache] auto planner on; sizing hot/warm from device "
+                    "and host (overrides: budget flags)"
+                )
+            else:
+                logger.info(
+                    "[HotCache] hot_budget_gb=0 (no-auto); using Phase 0 "
+                    "default %.1f GiB",
+                    DEFAULT_HOT_BUDGET_GB,
+                )
 
         moe_units = [u for u in self.units if u.id.kind == UnitKind.MOE_EXPERTS]
         compact_s = self._decide_compact_slots(moe_units)
         if compact_s is not None:
             gpu_units = [u for u in self.units if u.id.kind != UnitKind.MOE_EXPERTS]
-            extra_warm = sum(u.nbytes for u in moe_units)
+            # Stream-cold MoE experts are on NVMe — not counted as warm RAM.
+            extra_warm = sum(
+                u.nbytes for u in moe_units if not (u.stream_cold or u.cold_spilled)
+            )
             reserved = compact_s * _moe_row_nbytes(moe_units[0])
         else:
             gpu_units = self.units
@@ -182,11 +222,16 @@ class HotCacheOffloader(BaseOffloader):
         )
         self.store = WarmStore(plan.warm_budget_bytes, self._pin)
         for unit in self.units:
+            if unit.stream_cold or unit.cold_spilled:
+                # Experts already on NVMe (or will be installed from cold).
+                continue
             self.store.put(unit)
             for name in unit.param_names:
                 try:
                     param = get_param(unit.module, name)
                 except AttributeError:
+                    continue
+                if name not in unit.cpu_storage:
                     continue
                 param.data = unit.cpu_storage[name]
         if torch.cuda.is_available():
@@ -388,13 +433,27 @@ class HotCacheOffloader(BaseOffloader):
         self.metrics.hc_stream_h2d_bytes += unit.nbytes
 
     def _park_unit_on_cpu(self, unit: CacheUnit) -> None:
+        stream_moe = self._should_stream_cold_moe(unit)
+        if stream_moe:
+            unit.stream_cold = True
         for name in unit.param_names:
             try:
                 param = get_param(unit.module, name)
             except AttributeError:
                 continue
             src = param.data
+            is_expert_w = name.endswith("w13_weight") or name.endswith("w2_weight")
+            if stream_moe and is_expert_w:
+                # Do not allocate full [E,…] banks in RAM. Keep a 0-size CPU
+                # placeholder; stream-cold weight_loader materializes one layer
+                # bank, dumps to NVMe, then returns to 0-size.
+                unit.cold_shapes[name] = (tuple(src.shape), src.dtype)
+                # nn.Parameter rejects device=meta set_data; use empty CPU stub.
+                param.data = torch.empty(0, dtype=src.dtype, device="cpu")
+                continue
             if src.device.type == "cpu" and (not self._pin or src.is_pinned()):
+                continue
+            if src.device.type == "meta":
                 continue
             host = torch.empty_strided(
                 size=src.size(),
@@ -406,6 +465,372 @@ class HotCacheOffloader(BaseOffloader):
             )
             host.copy_(src)
             param.data = host
+
+    def _install_stream_cold_loaders(self, unit: CacheUnit) -> None:
+        """Wrap MoE weight_loaders: dump each expert row to NVMe as it completes."""
+        from vllm.model_executor.model_loader.weight_utils import (
+            default_weight_loader,
+        )
+
+        # tag -> expert_id -> shards seen (w13 needs w1+w3; w2 is one-shot)
+        unit._stream_shards = {"w13": {}, "w2": {}}  # type: ignore[attr-defined]
+        unit._stream_done = {"w13": set(), "w2": set()}  # type: ignore[attr-defined]
+        for name in list(unit.param_names):
+            if not (name.endswith("w13_weight") or name.endswith("w2_weight")):
+                continue
+            try:
+                param = get_param(unit.module, name)
+            except AttributeError:
+                continue
+            tag = "w13" if name.endswith("w13_weight") else "w2"
+            orig = getattr(param, "weight_loader", None)
+            if orig is None:
+                orig = default_weight_loader
+
+            def _make_loader(
+                u: CacheUnit = unit,
+                n: str = name,
+                tg: str = tag,
+                o=orig,
+            ):
+                def _loader(*args, **kwargs):
+                    # RoutedExperts calls weight_loader(param=..., loaded_weight=...).
+                    if args:
+                        p = args[0]
+                        loaded_weight = args[1]
+                        rest_a = args[2:]
+                    else:
+                        p = kwargs.pop("param")
+                        loaded_weight = kwargs.pop("loaded_weight")
+                        rest_a = ()
+                    return self._stream_cold_moe_load(
+                        u, n, tg, p, loaded_weight, o, *rest_a, **kwargs
+                    )
+
+                _loader.supports_moe_loading = getattr(  # type: ignore[attr-defined]
+                    o, "supports_moe_loading", True
+                )
+                return _loader
+
+            param.weight_loader = _make_loader()  # type: ignore[method-assign]
+            self._stream_param_to_unit[id(param)] = (unit, name, tag)
+
+    def _install_process_weights_patch(self) -> None:
+        """Hydrate→process→re-spill one MoE layer at a time (keeps host peak low)."""
+        if getattr(HotCacheOffloader, "_pw_patched", False):
+            return
+        try:
+            import vllm.model_executor.model_loader.base_loader as base_loader_mod
+            import vllm.model_executor.model_loader.utils as loader_utils
+        except ImportError as exc:
+            logger.warning("[HotCache] process_weights patch skipped: %s", exc)
+            return
+        orig = loader_utils.process_weights_after_loading
+        # Prefer the function object currently bound in base_loader (the one
+        # load_model actually calls after `from utils import ...`).
+        orig_bl = getattr(
+            base_loader_mod, "process_weights_after_loading", orig
+        )
+
+        def _wrapped(model, model_config, target_device):
+            off = get_hot_cache()
+            if off is None or off._stream_cold is None:
+                return orig_bl(model, model_config, target_device)
+            logger.info(
+                "[HotCache] process_weights stream-cold path (%d units)",
+                sum(1 for u in off.units if u.stream_cold or u.cold_spilled),
+            )
+            return off._process_weights_stream_cold(
+                model, model_config, target_device, orig_bl
+            )
+
+        loader_utils.process_weights_after_loading = _wrapped  # type: ignore[assignment]
+        base_loader_mod.process_weights_after_loading = _wrapped  # type: ignore[assignment]
+        # Also patch the class method body if load_model closed over a name.
+        if hasattr(base_loader_mod, "BaseModelLoader"):
+            bl_cls = base_loader_mod.BaseModelLoader
+            if hasattr(bl_cls, "load_model"):
+                _orig_lm = bl_cls.load_model
+
+                def _lm(self, *args, **kwargs):
+                    # Re-assert binding every load (defensive).
+                    base_loader_mod.process_weights_after_loading = _wrapped
+                    loader_utils.process_weights_after_loading = _wrapped
+                    return _orig_lm(self, *args, **kwargs)
+
+                bl_cls.load_model = _lm  # type: ignore[method-assign]
+        HotCacheOffloader._pw_patched = True  # type: ignore[attr-defined]
+        logger.info("[HotCache] installed process_weights stream-cold patch")
+
+    def _process_weights_stream_cold(
+        self, model, model_config, target_device, orig_fn
+    ):
+        """Run stock process_weights, hydrating stream-cold MoE one module at a time.
+
+        Walks modules in the same order as stock process_weights and for each
+        stream-cold MoE module: hydrate → process that module only → re-spill.
+        """
+        from vllm.model_executor.layers.quantization.base_config import (
+            QuantizeMethodBase,
+        )
+        from vllm.model_executor.model_loader.utils import device_loading_context
+
+        def _units_for(module: nn.Module) -> list[CacheUnit]:
+            """Find stream-cold units by Parameter identity on this module."""
+            found: list[CacheUnit] = []
+            seen: set[int] = set()
+            for _, p in module.named_parameters(recurse=False):
+                info = self._stream_param_to_unit.get(id(p))
+                if info is None:
+                    continue
+                unit = info[0]
+                if id(unit) not in seen:
+                    found.append(unit)
+                    seen.add(id(unit))
+            return found
+
+        processed_stream: set[int] = set()
+        for _, module in model.named_modules():
+            quant_method = getattr(module, "quant_method", None)
+            if not isinstance(quant_method, QuantizeMethodBase):
+                continue
+            units = _units_for(module)
+            if units:
+                processed_stream.add(id(module))
+                self._hydrate_stream_cold_units(units)
+                try:
+                    with device_loading_context(module, target_device):
+                        quant_method.process_weights_after_loading(module)
+                    if hasattr(module, "update_param_tp_status"):
+                        module.update_param_tp_status()
+                finally:
+                    # Drop kernel that pinned full-E host banks we're about to free.
+                    if hasattr(quant_method, "moe_kernel"):
+                        quant_method.moe_kernel = None
+                    self._respill_stream_cold_units(units)
+                continue
+            with device_loading_context(module, target_device):
+                quant_method.process_weights_after_loading(module)
+            if hasattr(module, "update_param_tp_status"):
+                module.update_param_tp_status()
+
+        # Residual hooks (attention/HPC/model-level) via orig; no-op quant we did.
+        noop_restores: list[tuple[object, object]] = []
+        for _, module in model.named_modules():
+            qm = getattr(module, "quant_method", None)
+            if qm is None or not isinstance(qm, QuantizeMethodBase):
+                continue
+            if id(module) in processed_stream:
+                o = qm.process_weights_after_loading
+                qm.process_weights_after_loading = lambda layer: None  # type: ignore[method-assign]
+                noop_restores.append((qm, o))
+        try:
+            return orig_fn(model, model_config, target_device)
+        finally:
+            for qm, o in noop_restores:
+                qm.process_weights_after_loading = o  # type: ignore[method-assign]
+
+    def _hydrate_stream_cold_units(self, units: list[CacheUnit]) -> None:
+        cold = self._ensure_stream_cold()
+        for unit in units:
+            for name in unit.param_names:
+                if not (name.endswith("w13_weight") or name.endswith("w2_weight")):
+                    continue
+                shape_dtype = unit.cold_shapes.get(name)
+                if shape_dtype is None:
+                    logger.warning(
+                        "[HotCache] hydrate skip %s L%s: no cold_shapes",
+                        name,
+                        unit.id.layer_idx,
+                    )
+                    continue
+                shape, dtype = shape_dtype
+                tag = "w13" if name.endswith("w13_weight") else "w2"
+                e_count = int(shape[0])
+                bank = torch.empty(shape, dtype=dtype, device="cpu")
+                n_ok = 0
+                for e in range(e_count):
+                    path = cold.half_path(unit.id.layer_idx, e, tag)
+                    if path.is_file():
+                        row = torch.load(path, map_location="cpu", weights_only=True)
+                        bank[e].copy_(row)
+                        n_ok += 1
+                    elif cold.has_expert(unit.id.layer_idx, e):
+                        w13, w2 = cold.load_expert(unit.id.layer_idx, e)
+                        bank[e].copy_(w13 if tag == "w13" else w2)
+                        n_ok += 1
+                if n_ok == 0:
+                    raise RuntimeError(
+                        f"stream-cold hydrate found 0 experts for L{unit.id.layer_idx} {tag} "
+                        f"in {cold.root}"
+                    )
+                param = get_param(unit.module, name)
+                param.data = bank
+                logger.info(
+                    "[HotCache] hydrate L%s %s %s experts=%d/%d",
+                    unit.id.layer_idx,
+                    tag,
+                    tuple(bank.shape),
+                    n_ok,
+                    e_count,
+                )
+
+    def _respill_stream_cold_units(self, units: list[CacheUnit]) -> None:
+        cold = self._ensure_stream_cold()
+        for unit in units:
+            for name in unit.param_names:
+                if not (name.endswith("w13_weight") or name.endswith("w2_weight")):
+                    continue
+                try:
+                    param = get_param(unit.module, name)
+                except AttributeError:
+                    continue
+                tag = "w13" if name.endswith("w13_weight") else "w2"
+                bank = param.data
+                if bank.numel() == 0:
+                    continue
+                shape_dtype = unit.cold_shapes.get(name)
+                expect_dtype = shape_dtype[1] if shape_dtype else bank.dtype
+                # Overwrite half files with processed weights.
+                nbytes = cold.dump_fused_half(unit.id.layer_idx, tag, bank)
+                self._stream_cold_bytes += nbytes
+                param.data = torch.empty(0, dtype=expect_dtype, device="cpu")
+                del bank
+            unit.cold_spilled = True
+            unit.stream_cold = True
+        gc.collect()
+
+    def _stream_cold_moe_load(
+        self,
+        unit: CacheUnit,
+        name: str,
+        tag: str,
+        param: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        orig_loader,
+        *args,
+        **kwargs,
+    ):
+        """Expert-wise load into a transient host bank; dump rows to NVMe ASAP."""
+        shape_dtype = unit.cold_shapes.get(name)
+        if shape_dtype is None:
+            shape_dtype = (tuple(param.shape), param.dtype)
+            if param.device.type == "meta" and loaded_weight.dim() >= 1:
+                # Infer E from loader context later; keep park-time shape.
+                pass
+            unit.cold_shapes[name] = shape_dtype
+        expect_shape, expect_dtype = shape_dtype
+        e_count = int(expect_shape[0]) if expect_shape else 0
+
+        lw = loaded_weight.detach()
+        # Full-bank in one call (no moe kwargs).
+        if (
+            not args
+            and "expert_id" not in kwargs
+            and "shard_id" not in kwargs
+            and lw.numel() == int(math.prod(expect_shape))
+        ):
+            if tuple(lw.shape) != tuple(expect_shape):
+                lw = lw.reshape(expect_shape)
+            return self._stream_cold_dump_half(unit, name, tag, param, lw)
+
+        # Materialize transient host bank for expert-wise writes (one layer).
+        if param.device.type == "meta" or param.numel() == 0:
+            param.data = torch.empty(
+                expect_shape, dtype=expect_dtype, device="cpu"
+            )
+
+        try:
+            result = orig_loader(param, loaded_weight, *args, **kwargs)
+        except TypeError:
+            result = orig_loader(
+                param=param, loaded_weight=loaded_weight, **kwargs
+            )
+
+        expert_id = kwargs.get("expert_id")
+        shard_id = kwargs.get("shard_id")
+        if expert_id is None and len(args) >= 3 and isinstance(args[2], int):
+            expert_id = args[2]
+        if shard_id is None and len(args) >= 2 and isinstance(args[1], str):
+            shard_id = args[1]
+        if not isinstance(expert_id, int) or expert_id < 0 or e_count <= 0:
+            return result
+
+        shards_map: dict = unit._stream_shards[tag]  # type: ignore[attr-defined]
+        done: set = unit._stream_done[tag]  # type: ignore[attr-defined]
+        sh = shards_map.setdefault(int(expert_id), set())
+        if isinstance(shard_id, str):
+            sh.add(shard_id)
+        else:
+            sh.add("_")
+
+        complete = False
+        if tag == "w2":
+            complete = True
+        elif "w1" in sh and "w3" in sh:
+            complete = True
+        elif sh - {"w1", "w2", "w3"}:
+            # Nonstandard shard labels — treat as complete after any write.
+            complete = True
+        elif len(sh) >= 2:
+            complete = True
+
+        if complete and int(expert_id) not in done:
+            cold = self._ensure_stream_cold()
+            row = param.data[int(expert_id)].detach().contiguous().clone()
+            path = cold.half_path(unit.id.layer_idx, int(expert_id), tag)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(row, path)
+            self._stream_cold_bytes += int(row.nbytes)
+            cold.bytes_dumped += int(row.nbytes)
+            done.add(int(expert_id))
+            del row
+
+        if e_count > 0 and len(done) >= e_count:
+            # Free the whole transient bank for this half.
+            param.data = torch.empty(0, dtype=expect_dtype, device="cpu")
+            gc.collect()
+            cold = self._stream_cold
+            if cold is not None and cold.has_expert(unit.id.layer_idx, 0):
+                unit.cold_spilled = True
+                unit.stream_cold = True
+            logger.info(
+                "[HotCache] stream-cold layer=%s %s complete E=%d -> NVMe",
+                unit.id.layer_idx,
+                tag,
+                e_count,
+            )
+        return result
+
+    def _stream_cold_dump_half(
+        self,
+        unit: CacheUnit,
+        name: str,
+        tag: str,
+        param: torch.Tensor,
+        bank: torch.Tensor,
+    ) -> None:
+        cold = self._ensure_stream_cold()
+        shape_dtype = unit.cold_shapes.get(name)
+        expect_dtype = (
+            shape_dtype[1] if shape_dtype is not None else bank.dtype
+        )
+        nbytes = cold.dump_fused_half(unit.id.layer_idx, tag, bank)
+        self._stream_cold_bytes += nbytes
+        param.data = torch.empty(0, dtype=expect_dtype, device="cpu")
+        del bank
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if cold.has_expert(unit.id.layer_idx, 0):
+            unit.cold_spilled = True
+            unit.stream_cold = True
+        logger.info(
+            "[HotCache] stream-cold layer=%s %s -> NVMe (%.3f GiB)",
+            unit.id.layer_idx,
+            tag,
+            nbytes / GiB,
+        )
 
     def _prune_deleted_params(self) -> None:
         kept: list[CacheUnit] = []
@@ -873,6 +1298,28 @@ class HotCacheOffloader(BaseOffloader):
     def _is_compact_moe(self, unit: CacheUnit) -> bool:
         return self.expert_cache is not None and unit.id.kind == UnitKind.MOE_EXPERTS
 
+    def _moe_bank_meta(
+        self, unit: CacheUnit
+    ) -> tuple[tuple[int, ...], torch.dtype, tuple[int, ...], torch.dtype]:
+        """Return (w13_shape, w13_dtype, w2_shape, w2_dtype) for a MoE unit."""
+        w13_n = next(n for n in unit.param_names if n.endswith("w13_weight"))
+        w2_n = next(n for n in unit.param_names if n.endswith("w2_weight"))
+        if w13_n in unit.cold_shapes and w2_n in unit.cold_shapes:
+            s13, d13 = unit.cold_shapes[w13_n]
+            s2, d2 = unit.cold_shapes[w2_n]
+            return s13, d13, s2, d2
+        if w13_n in unit.cpu_storage and w2_n in unit.cpu_storage:
+            w13 = unit.cpu_storage[w13_n]
+            w2 = unit.cpu_storage[w2_n]
+            return tuple(w13.shape), w13.dtype, tuple(w2.shape), w2.dtype
+        w13 = get_param(unit.module, w13_n).data
+        w2 = get_param(unit.module, w2_n).data
+        if w13.device.type == "meta" or w2.device.type == "meta":
+            raise RuntimeError(
+                "MoE expert shapes unknown (meta param without cold_shapes)"
+            )
+        return tuple(w13.shape), w13.dtype, tuple(w2.shape), w2.dtype
+
     def _decide_compact_slots(self, moe_units: list[CacheUnit]) -> int | None:
         if not moe_units:
             return None
@@ -884,25 +1331,45 @@ class HotCacheOffloader(BaseOffloader):
                 )
             return None
         try:
-            w13_n = next(n for n in first.param_names if n.endswith("w13_weight"))
-            w2_n = next(n for n in first.param_names if n.endswith("w2_weight"))
-            w13 = get_param(first.module, w13_n).data
-            w2 = get_param(first.module, w2_n).data
-        except (StopIteration, AttributeError):
+            s13, d13, s2, d2 = self._moe_bank_meta(first)
+        except (StopIteration, AttributeError, RuntimeError):
             return None
-        e = int(w13.shape[0])
-        bpe = int(w13[0].nbytes + w2[0].nbytes)
-        top_k = _infer_top_k(first.module)
-        hot = int((self.cfg.hot_budget_gb or DEFAULT_HOT_BUDGET_GB) * GiB)
-        s = compute_expert_slots(
-            expert_slots=self.cfg.expert_slots,
-            hot_budget_bytes=hot,
-            bytes_per_expert=bpe,
-            top_k=top_k,
-            num_experts=e,
-            num_moe_layers=len(moe_units),
+        e = int(s13[0])
+        # bytes per expert row (exclude dim0)
+        bpe = int(
+            math.prod(s13[1:]) * d13.itemsize + math.prod(s2[1:]) * d2.itemsize
         )
-        if self.cfg.expert_slots <= 0:
+        top_k = _infer_top_k(first.module)
+        if self.cfg.hot_budget_gb:
+            hot = int(self.cfg.hot_budget_gb * GiB)
+        elif self.cfg.auto and torch.cuda.is_available():
+            _free, gpu_total = torch.cuda.mem_get_info()
+            hot = int(gpu_total * self.cfg.headroom_ratio)
+        else:
+            hot = int(DEFAULT_HOT_BUDGET_GB * GiB)
+        if self.cfg.expert_slots > 0:
+            s = compute_expert_slots(
+                expert_slots=self.cfg.expert_slots,
+                hot_budget_bytes=hot,
+                bytes_per_expert=bpe,
+                top_k=top_k,
+                num_experts=e,
+                num_moe_layers=len(moe_units),
+            )
+        elif self.cfg.auto:
+            if getattr(torch.version, "hip", None):
+                s = e
+                logger.info("[HotCache] auto compact S=E=%d (ROCm)", e)
+            else:
+                s = compute_expert_slots(
+                    expert_slots=0,
+                    hot_budget_bytes=hot,
+                    bytes_per_expert=bpe,
+                    top_k=top_k,
+                    num_experts=e,
+                    num_moe_layers=len(moe_units),
+                )
+        else:
             return None
         if s <= 0:
             if self.cfg.fallback == "error":
@@ -917,26 +1384,34 @@ class HotCacheOffloader(BaseOffloader):
         first = moe_units[0]
         w13_n = next(n for n in first.param_names if n.endswith("w13_weight"))
         w2_n = next(n for n in first.param_names if n.endswith("w2_weight"))
-        w13_host = first.cpu_storage[w13_n]
-        w2_host = first.cpu_storage[w2_n]
+        s13, d13, s2, d2 = self._moe_bank_meta(first)
+        num_experts = int(s13[0])
         w13_hot = torch.empty(
-            (slot_count, *w13_host.shape[1:]),
-            dtype=w13_host.dtype,
+            (slot_count, *s13[1:]),
+            dtype=d13,
             device=device,
         )
         w2_hot = torch.empty(
-            (slot_count, *w2_host.shape[1:]),
-            dtype=w2_host.dtype,
+            (slot_count, *s2[1:]),
+            dtype=d2,
             device=device,
         )
         layers: dict[int, LayerExpertHost] = {}
+        stream_cold_active = self._stream_cold is not None and any(
+            u.cold_spilled or u.stream_cold for u in moe_units
+        )
         for unit in moe_units:
             u_w13 = next(n for n in unit.param_names if n.endswith("w13_weight"))
             u_w2 = next(n for n in unit.param_names if n.endswith("w2_weight"))
+            w13_h = unit.cpu_storage.get(u_w13)
+            w2_h = unit.cpu_storage.get(u_w2)
+            # Stream-cold: no host banks — LayerExpertHost stays cold-only.
+            if unit.stream_cold or unit.cold_spilled:
+                w13_h, w2_h = None, None
             layers[unit.id.layer_idx] = LayerExpertHost(
                 layer_idx=unit.id.layer_idx,
-                w13_host=unit.cpu_storage[u_w13],
-                w2_host=unit.cpu_storage[u_w2],
+                w13_host=w13_h,
+                w2_host=w2_h,
                 w13_name=u_w13,
                 w2_name=u_w2,
             )
@@ -947,7 +1422,7 @@ class HotCacheOffloader(BaseOffloader):
         stream = self.engine.copy_stream if self.engine is not None else None
         self.expert_cache = ExpertCache(
             slot_count=slot_count,
-            num_experts=int(w13_host.shape[0]),
+            num_experts=num_experts,
             w13_hot=w13_hot,
             w2_hot=w2_hot,
             layers=layers,
@@ -962,28 +1437,47 @@ class HotCacheOffloader(BaseOffloader):
             self.pool.total_bytes += param_nbytes(w13_hot) + param_nbytes(w2_hot)
         self._index_moe_gates()
         if self.cfg.cold_dir:
-            cold = ColdStore(
-                self.cfg.cold_dir,
-                self.default_model_id or "default",
-                self._pin,
-            )
-            freed = self.expert_cache.spill_hosts(cold)
-            for unit in moe_units:
-                for name in list(unit.param_names):
-                    if not (name.endswith("w13_weight") or name.endswith("w2_weight")):
-                        continue
-                    host_t = unit.cpu_storage.pop(name, None)
-                    if host_t is not None:
-                        unit.nbytes = max(0, unit.nbytes - param_nbytes(host_t))
-                        del host_t
-            if self.store is not None and freed:
-                self.store.release_bytes(freed)
-            self.metrics.hc_cold_spill_bytes = freed
-            logger.info(
-                "[HotCache] cold spill dir=%s freed_warm=%.3fGiB experts_dumped",
-                self.cfg.cold_dir,
-                freed / GiB,
-            )
+            if stream_cold_active:
+                cold = self._stream_cold
+                assert cold is not None
+                self.expert_cache.cold = cold
+                # Spill any residual warm hosts (partial stream / non-expert).
+                residual = self.expert_cache.spill_hosts(cold)
+                freed = int(self._stream_cold_bytes) + int(residual)
+                self.expert_cache.cold_spill_bytes = freed
+                self.metrics.hc_cold_spill_bytes = freed
+                logger.info(
+                    "[HotCache] stream-cold NVMe dir=%s dumped=%.3fGiB "
+                    "residual_spill=%.3fGiB (host peak avoided for experts)",
+                    self.cfg.cold_dir,
+                    self._stream_cold_bytes / GiB,
+                    residual / GiB,
+                )
+            else:
+                cold = ColdStore(
+                    self.cfg.cold_dir,
+                    self.default_model_id or "default",
+                    self._pin,
+                )
+                freed = self.expert_cache.spill_hosts(cold)
+                for unit in moe_units:
+                    for name in list(unit.param_names):
+                        if not (
+                            name.endswith("w13_weight") or name.endswith("w2_weight")
+                        ):
+                            continue
+                        host_t = unit.cpu_storage.pop(name, None)
+                        if host_t is not None:
+                            unit.nbytes = max(0, unit.nbytes - param_nbytes(host_t))
+                            del host_t
+                if self.store is not None and freed:
+                    self.store.release_bytes(freed)
+                self.metrics.hc_cold_spill_bytes = freed
+                logger.info(
+                    "[HotCache] cold spill dir=%s freed_warm=%.3fGiB experts_dumped",
+                    self.cfg.cold_dir,
+                    freed / GiB,
+                )
         if self.cfg.usage_path:
             loaded = self.expert_cache.warm_from_usage(load_usage(self.cfg.usage_path))
             logger.info(
@@ -994,11 +1488,60 @@ class HotCacheOffloader(BaseOffloader):
         logger.info(
             "[HotCache] compact experts S=%d E=%d layers=%d table=%.3fGiB",
             slot_count,
-            int(w13_host.shape[0]),
+            num_experts,
             len(layers),
             (param_nbytes(w13_hot) + param_nbytes(w2_hot)) / GiB,
         )
+        # Drop kernels built against freed full-E banks, then build ONE kernel
+        # against the shared compact [S] GPU tables and attach it to every leaf.
+        self._bind_compact_moe_kernels(moe_units)
         self._configure_compact_cudagraphs()
+
+    def _bind_compact_moe_kernels(self, moe_units: list[CacheUnit]) -> None:
+        leaves: list[nn.Module] = []
+        seen: set[int] = set()
+        for unit in moe_units:
+            for name in unit.param_names:
+                if not name.endswith("w13_weight"):
+                    continue
+                try:
+                    pref = get_param(unit.module, name)
+                except AttributeError:
+                    continue
+                for mod in unit.module.modules():
+                    qm = getattr(mod, "quant_method", None)
+                    if qm is None:
+                        continue
+                    if any(p is pref for _, p in mod.named_parameters(recurse=False)):
+                        if id(mod) not in seen:
+                            seen.add(id(mod))
+                            leaves.append(mod)
+                        break
+        if not leaves:
+            logger.warning("[HotCache] no MoE leaves for compact kernel bind")
+            return
+        for mod in leaves:
+            qm = mod.quant_method
+            if hasattr(qm, "moe_kernel"):
+                qm.moe_kernel = None
+        first = leaves[0]
+        qm0 = first.quant_method
+        # process_weights pads + builds kernel for current param shapes (= S).
+        qm0.process_weights_after_loading(first)
+        kernel = getattr(qm0, "moe_kernel", None)
+        qcfg = getattr(qm0, "moe_quant_config", None)
+        if kernel is None:
+            logger.warning("[HotCache] compact kernel bind produced no kernel")
+            return
+        for mod in leaves[1:]:
+            qm = mod.quant_method
+            qm.moe_kernel = kernel
+            if qcfg is not None:
+                qm.moe_quant_config = qcfg
+        logger.info(
+            "[HotCache] bound compact MoE kernel (S-tables) to %d leaves",
+            len(leaves),
+        )
 
     def _configure_compact_cudagraphs(self) -> None:
         """Keep compact MoE prepare eager: split on moe_forward, drop FULL CG.
@@ -1082,8 +1625,17 @@ def get_hot_cache() -> HotCacheOffloader | None:
 def _moe_row_nbytes(unit: CacheUnit) -> int:
     w13_n = next(n for n in unit.param_names if n.endswith("w13_weight"))
     w2_n = next(n for n in unit.param_names if n.endswith("w2_weight"))
-    w13 = get_param(unit.module, w13_n).data
-    w2 = get_param(unit.module, w2_n).data
+    if w13_n in unit.cold_shapes and w2_n in unit.cold_shapes:
+        s13, d13 = unit.cold_shapes[w13_n]
+        s2, d2 = unit.cold_shapes[w2_n]
+        return int(math.prod(s13[1:]) * d13.itemsize + math.prod(s2[1:]) * d2.itemsize)
+    w13 = unit.cpu_storage.get(w13_n)
+    w2 = unit.cpu_storage.get(w2_n)
+    if w13 is None or w2 is None:
+        w13 = get_param(unit.module, w13_n).data
+        w2 = get_param(unit.module, w2_n).data
+    if w13.device.type == "meta" or w2.device.type == "meta":
+        raise RuntimeError("cannot size MoE row from meta without cold_shapes")
     return int(w13[0].nbytes + w2[0].nbytes)
 
 

@@ -57,6 +57,13 @@ class CacheUnit:
     prefetch_in_capture: bool = False
     event_valid_for_eager: bool = False
     dedicated: bool = False
+    # Stream-to-cold (NVMe): expert banks never fully resident in RAM.
+    stream_cold: bool = False
+    cold_spilled: bool = False
+    # name -> (shape, dtype)
+    cold_shapes: dict[str, tuple[tuple[int, ...], torch.dtype]] = field(
+        default_factory=dict
+    )
 
 
 def segment_match(name: str, token: str) -> bool:
