@@ -536,6 +536,7 @@ class EngineArgs:
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
     offload_params: set[str] = get_field(PrefetchOffloadConfig, "offload_params")
     enable_hot_cache: bool = HotCacheConfig.enabled
+    hot_cache_auto: bool = HotCacheConfig.auto
     hot_cache_budget_gb: float = HotCacheConfig.hot_budget_gb
     hot_cache_warm_budget_gb: float = HotCacheConfig.warm_budget_gb
     hot_cache_policy: str = HotCacheConfig.policy
@@ -1317,6 +1318,15 @@ class EngineArgs:
         enable_hc = dict(hc_kwargs["enabled"])
         enable_hc["dest"] = "enable_hot_cache"
         offload_group.add_argument("--enable-hot-cache", **enable_hc)
+        offload_group.add_argument(
+            "--hot-cache-no-auto",
+            dest="hot_cache_auto",
+            action="store_false",
+            help=(
+                "Disable auto GPU/RAM/NVMe planner. Uses Phase 0 defaults "
+                "(8 GiB hot / 128 GiB warm) unless budgets are set."
+            ),
+        )
         budget_kw = dict(hc_kwargs["hot_budget_gb"])
         budget_kw["dest"] = "hot_cache_budget_gb"
         offload_group.add_argument("--hot-cache-budget-gb", **budget_kw)
@@ -2609,6 +2619,7 @@ class EngineArgs:
             ),
             hotcache=HotCacheConfig(
                 enabled=hc_enabled,
+                auto=self.hot_cache_auto,
                 hot_budget_gb=self.hot_cache_budget_gb,
                 warm_budget_gb=self.hot_cache_warm_budget_gb,
                 policy=self.hot_cache_policy,  # type: ignore[arg-type]

@@ -89,14 +89,19 @@ class HotCacheConfig:
     """Master switch. Also implied by VLLM_ENABLE_HOT_CACHE_ADAPTER=1
     when offload_backend is auto."""
 
+    auto: bool = True
+    """Size hot/warm from free GPU and host RAM. Explicit budget flags win.
+    False restores Phase 0 defaults (8 GiB hot / 128 GiB warm).
+    Cold spill still requires --hot-cache-cold-dir."""
+
     hot_budget_gb: float = 0
     """Max VRAM for the cacheable weight working set, GiB.
-    0 = auto. Phase 0 default on a 16 GB T4 is 8 GiB.
+    0 = auto (device leftover) when auto=True, else Phase 0 default 8 GiB.
     Does not include KV, activations, or pinned trunk."""
 
     warm_budget_gb: float = 0
-    """Max pinned host bytes for WarmStore, GiB. 0 = auto.
-    Phase 0 default is 128 GiB; hard cap 192 GiB. Do not use 0.75*MemTotal."""
+    """Max host bytes for WarmStore, GiB. 0 = auto (host * headroom)
+    when auto=True, else Phase 0 default 128 GiB. Pin path hard-caps 192 GiB."""
 
     policy: HotCachePolicy = "lfru"
 

@@ -44,6 +44,59 @@ def host_total_bytes() -> int:
         return 0
 
 
+def host_available_bytes() -> int:
+    """Return MemAvailable (or MemFree+Cached), else MemTotal."""
+    try:
+        info: dict[str, int] = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+        if "MemAvailable" in info:
+            return info["MemAvailable"]
+        return info.get("MemFree", 0) + info.get("Cached", 0)
+    except (OSError, ValueError):
+        return host_total_bytes()
+
+
+def _auto_hot_bytes(
+    cfg: HotCacheConfig,
+    *,
+    usable_gpu: int,
+    floor: int,
+    kv_reserved_bytes: int,
+    unit_bytes_max: int,
+) -> int:
+    if cfg.hot_budget_gb:
+        return int(cfg.hot_budget_gb * GiB)
+    if cfg.auto and usable_gpu > 0:
+        leftover = max(usable_gpu - floor - kv_reserved_bytes, 0)
+        min_hot = (cfg.prefetch_step + 1) * unit_bytes_max
+        return max(leftover, min_hot)
+    return int(DEFAULT_HOT_BUDGET_GB * GiB)
+
+
+def _auto_warm_bytes(cfg: HotCacheConfig, host_total_bytes_: int) -> int:
+    if cfg.warm_budget_gb:
+        return int(cfg.warm_budget_gb * GiB)
+    if cfg.auto:
+        host = host_total_bytes_ or host_available_bytes()
+        warm = (
+            int(host * cfg.headroom_ratio)
+            if host
+            else int(DEFAULT_WARM_BUDGET_GB * GiB)
+        )
+        if cfg.pin_memory is not False:
+            warm = min(warm, int(WARM_BUDGET_HARD_CAP_GB * GiB))
+        return warm
+    warm = int(DEFAULT_WARM_BUDGET_GB * GiB)
+    warm = min(warm, int(WARM_BUDGET_HARD_CAP_GB * GiB))
+    if host_total_bytes_ > 0:
+        warm = min(warm, int(host_total_bytes_ * cfg.headroom_ratio))
+    return warm
+
+
 def plan_memory(
     cfg: HotCacheConfig,
     units: list[CacheUnit],
@@ -70,10 +123,13 @@ def plan_memory(
             "or raise --hot-cache-budget-gb after reducing KV."
         )
 
-    if cfg.hot_budget_gb:
-        hot = int(cfg.hot_budget_gb * GiB)
-    else:
-        hot = int(DEFAULT_HOT_BUDGET_GB * GiB)
+    hot = _auto_hot_bytes(
+        cfg,
+        usable_gpu=usable_gpu,
+        floor=floor,
+        kv_reserved_bytes=kv_reserved_bytes,
+        unit_bytes_max=unit_bytes_max,
+    )
     if usable_gpu > 0:
         leftover = max(usable_gpu - floor - kv_reserved_bytes, 0)
         if leftover:
@@ -82,19 +138,18 @@ def plan_memory(
         hot = max(hot - reserved_hot_bytes, 0)
 
     warm_need = sum(u.nbytes for u in units) + extra_warm_bytes
-    if cfg.warm_budget_gb:
-        warm = int(cfg.warm_budget_gb * GiB)
-    else:
-        warm = int(DEFAULT_WARM_BUDGET_GB * GiB)
-    warm = min(warm, int(WARM_BUDGET_HARD_CAP_GB * GiB))
-    if host_total_bytes_ > 0:
-        usable_host = int(host_total_bytes_ * cfg.headroom_ratio)
-        warm = min(warm, usable_host)
+    warm = _auto_warm_bytes(cfg, host_total_bytes_)
 
     if warm_need > warm:
+        if not cfg.cold_dir:
+            hint = " Set --hot-cache-cold-dir to spill MoE experts to NVMe."
+        else:
+            hint = (
+                " Cold dir is set but remaining (dense) weights still exceed warm RAM."
+            )
         raise MemoryPlanError(
             f"model warm copy {warm_need / GiB:.1f} GiB exceeds warm budget "
-            f"{warm / GiB:.1f} GiB."
+            f"{warm / GiB:.1f} GiB.{hint}"
         )
 
     if unit_bytes_max == 0 or num_units == 0:

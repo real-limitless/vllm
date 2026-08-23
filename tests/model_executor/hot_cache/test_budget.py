@@ -123,3 +123,94 @@ def test_retain_first_picks_low_indices():
     assert dedicated == [0]
     assert stream == [1, 2, 3]
     assert slots == 2
+
+
+def test_auto_hot_from_gpu_leftover():
+    units = [_unit(64 * 1024**2) for _ in range(4)]
+    plan = plan_memory(
+        HotCacheConfig(enabled=True),
+        units,
+        trunk_units=[],
+        gpu_total_bytes=16 * GiB,
+        host_total_bytes_=64 * GiB,
+    )
+    assert plan.hot_budget_bytes > int(8 * GiB)
+    assert plan.hot_budget_bytes <= int(16 * GiB * 0.75)
+
+
+def test_no_auto_hot_is_phase0():
+    units = [_unit(64 * 1024**2) for _ in range(4)]
+    plan = plan_memory(
+        HotCacheConfig(enabled=True, auto=False),
+        units,
+        trunk_units=[],
+        gpu_total_bytes=16 * GiB,
+        host_total_bytes_=64 * GiB,
+    )
+    assert plan.hot_budget_bytes == int(8 * GiB)
+
+
+def test_auto_warm_from_host():
+    units = [_unit(GiB)]
+    plan = plan_memory(
+        HotCacheConfig(enabled=True, pin_memory=False),
+        units,
+        trunk_units=[],
+        gpu_total_bytes=16 * GiB,
+        host_total_bytes_=64 * GiB,
+    )
+    assert plan.warm_budget_bytes == int(64 * GiB * 0.75)
+
+
+def test_no_auto_warm_is_phase0():
+    units = [_unit(GiB)]
+    plan = plan_memory(
+        HotCacheConfig(enabled=True, auto=False, pin_memory=False),
+        units,
+        trunk_units=[],
+        gpu_total_bytes=16 * GiB,
+        host_total_bytes_=512 * GiB,
+    )
+    assert plan.warm_budget_bytes == int(128 * GiB)
+
+
+def test_explicit_budgets_override_auto():
+    units = [_unit(GiB)]
+    plan = plan_memory(
+        HotCacheConfig(
+            enabled=True,
+            hot_budget_gb=4,
+            warm_budget_gb=16,
+            pin_memory=False,
+        ),
+        units,
+        trunk_units=[],
+        gpu_total_bytes=16 * GiB,
+        host_total_bytes_=64 * GiB,
+    )
+    assert plan.hot_budget_bytes == 4 * GiB
+    assert plan.warm_budget_bytes == 16 * GiB
+
+
+def test_auto_overflow_refuses_with_cold_hint():
+    units = [_unit(200 * GiB)]
+    with pytest.raises(MemoryPlanError, match="hot-cache-cold-dir"):
+        plan_memory(
+            HotCacheConfig(enabled=True, pin_memory=False),
+            units,
+            trunk_units=[],
+            gpu_total_bytes=0,
+            host_total_bytes_=32 * GiB,
+        )
+
+
+def test_auto_overflow_with_cold_dir_refuses_dense():
+    units = [_unit(200 * GiB)]
+    with pytest.raises(MemoryPlanError, match="dense"):
+        plan_memory(
+            HotCacheConfig(enabled=True, pin_memory=False, cold_dir="/tmp/c"),
+            units,
+            trunk_units=[],
+            gpu_total_bytes=0,
+            host_total_bytes_=32 * GiB,
+        )
