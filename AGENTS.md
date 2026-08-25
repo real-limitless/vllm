@@ -129,12 +129,11 @@ Use [Google-style docstrings](https://google.github.io/styleguide/pyguide.html#3
 
 ### Commit messages
 
-Add attribution using commit trailers such as `Co-authored-by:` (other projects use `Assisted-by:` or `Generated-by:`):
+Do not add `Co-authored-by:`, `Assisted-by:`, or `Generated-by:` trailers.
 
 ```text
 Your commit message here
 
-Co-authored-by: Agent Name Here
 Signed-off-by: Your Name <your.email@example.com>
 ```
 
