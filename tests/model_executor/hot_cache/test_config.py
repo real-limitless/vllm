@@ -40,7 +40,7 @@ def test_stream_cold_when_auto_and_cold_dir():
     unit = CacheUnit(
         id=CacheUnitId(0, UnitKind.MOE_EXPERTS, "e"),
         module=nn.Linear(2, 2),
-        param_names=["w13_weight"],
+        param_names=["w13_weight", "w2_weight"],
         nbytes=8,
     )
     auto_on = HotCacheOffloader(
@@ -51,6 +51,19 @@ def test_stream_cold_when_auto_and_cold_dir():
         HotCacheConfig(enabled=True, auto=False, cold_dir="/tmp/c", expert_slots=0)
     )
     assert not no_auto._should_stream_cold_moe(unit)
+
+
+def test_stream_cold_skipped_for_quant_experts():
+    unit = CacheUnit(
+        id=CacheUnitId(0, UnitKind.MOE_EXPERTS, "e"),
+        module=nn.Linear(2, 2),
+        param_names=["w13_qweight", "w2_qweight", "w13_scales", "w2_scales"],
+        nbytes=8,
+    )
+    off = HotCacheOffloader(
+        HotCacheConfig(enabled=True, cold_dir="/tmp/c", expert_slots=8)
+    )
+    assert not off._should_stream_cold_moe(unit)
 
 
 def test_enable_hot_cache_cli_sets_fields():

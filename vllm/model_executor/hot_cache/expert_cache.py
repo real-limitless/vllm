@@ -8,7 +8,7 @@ import enum
 import threading
 import time
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -102,6 +102,7 @@ class LayerExpertHost:
     w2_host: torch.Tensor | None
     w13_name: str
     w2_name: str
+    extra_hosts: dict[str, torch.Tensor | None] = field(default_factory=dict)
 
     @property
     def is_warm(self) -> bool:
@@ -122,6 +123,7 @@ class ExpertCache:
         copy_stream: torch.cuda.Stream | None = None,
         wave_on_overflow: bool = True,
         io_depth: int = 2,
+        extra_hot: dict[str, torch.Tensor] | None = None,
     ):
         if slot_count <= 0:
             raise ValueError("slot_count must be > 0")
@@ -133,6 +135,13 @@ class ExpertCache:
         self.w2_hot = w2_hot
         self.w13_static = w13_hot
         self.w2_static = w2_hot
+        self.extra_hot = extra_hot or {}
+        for name, table in self.extra_hot.items():
+            if table.shape[0] != slot_count:
+                raise ValueError(
+                    f"extra compact table {name} dim0="
+                    f"{table.shape[0]} != S={slot_count}"
+                )
         self.layers = layers
         self.copy_stream = copy_stream
         self.wave_on_overflow = wave_on_overflow
@@ -144,7 +153,8 @@ class ExpertCache:
         self.metrics = ExpertCacheMetrics()
         self.pin_gen = 0
         self._held: set[int] = set()
-        self.bytes_per_expert = int(w13_hot[0].nbytes + w2_hot[0].nbytes)
+        extra_b = sum(int(t[0].nbytes) for t in self.extra_hot.values())
+        self.bytes_per_expert = int(w13_hot[0].nbytes + w2_hot[0].nbytes) + extra_b
         self.usage_hits: dict[tuple[int, int], int] = {}
         self.cold = None
         self.cold_spill_bytes = 0
@@ -426,22 +436,62 @@ class ExpertCache:
         dst_w13 = self.w13_hot[slot_idx]
         dst_w2 = self.w2_hot[slot_idx]
         src_w13, src_w2 = self._fetch_expert(layer_idx, expert_id)
+        extras = self._fetch_extras(layer_idx, expert_id)
         stream = self.copy_stream
+
+        def _copy(nb: bool) -> None:
+            dst_w13.copy_(src_w13, non_blocking=nb)
+            dst_w2.copy_(src_w2, non_blocking=nb)
+            for name, src in extras.items():
+                self.extra_hot[name][slot_idx].copy_(src, non_blocking=nb)
+
         if stream is not None and dst_w13.is_cuda:
             fork = torch.cuda.Event()
             torch.cuda.current_stream().record_event(fork)
             stream.wait_event(fork)
             with torch.cuda.stream(stream):
-                dst_w13.copy_(src_w13, non_blocking=True)
-                dst_w2.copy_(src_w2, non_blocking=True)
+                _copy(True)
             torch.cuda.current_stream().wait_stream(stream)
         else:
-            dst_w13.copy_(src_w13)
-            dst_w2.copy_(src_w2)
+            _copy(False)
+
+    def _fetch_extras(
+        self, layer_idx: int, expert_id: int
+    ) -> dict[str, torch.Tensor]:
+        if not self.extra_hot:
+            return {}
+        host = self.layers.get(layer_idx)
+        out: dict[str, torch.Tensor] = {}
+        for name in self.extra_hot:
+            bank = host.extra_hosts.get(name) if host is not None else None
+            if bank is None:
+                raise KeyError(
+                    f"no extra host {name} for layer {layer_idx} expert {expert_id}"
+                )
+            out[name] = bank[expert_id]
+        return out
 
 
 def bytes_per_expert(w13: torch.Tensor, w2: torch.Tensor) -> int:
     return int(w13[0].nbytes + w2[0].nbytes)
+
+
+def primary_moe_param_names(param_names: Sequence[str]) -> tuple[str, str] | None:
+    """Return (w13, w2) names: unquant ``*weight`` or AWQ/GPTQ ``*qweight``."""
+    w13 = next((n for n in param_names if n.endswith("w13_weight")), None)
+    w2 = next((n for n in param_names if n.endswith("w2_weight")), None)
+    if w13 and w2:
+        return w13, w2
+    w13 = next((n for n in param_names if n.endswith("w13_qweight")), None)
+    w2 = next((n for n in param_names if n.endswith("w2_qweight")), None)
+    if w13 and w2:
+        return w13, w2
+    return None
+
+
+def can_compact_moe(param_names: Sequence[str]) -> bool:
+    """AWQ/Marlin compact is not bit-identical; keep the full bank for quant."""
+    return is_unquant_expert_params(param_names)
 
 
 def is_unquant_expert_params(param_names: Sequence[str]) -> bool:
@@ -449,3 +499,18 @@ def is_unquant_expert_params(param_names: Sequence[str]) -> bool:
     has_w2 = any(n.endswith("w2_weight") for n in param_names)
     has_scale = any("scale" in n or n.endswith("_zp") for n in param_names)
     return has_w13 and has_w2 and not has_scale
+
+
+def stream_cold_moe_supported(param_names: Sequence[str]) -> bool:
+    """Return True if ColdStore can dump every expert tensor.
+
+    Stream-cold only writes ``w13`` / ``w2`` from ``*w13_weight`` /
+    ``*w2_weight``. Packed AWQ/GPTQ names (``*qweight``, scales, ``g_idx``)
+    would be skipped and must stay on the warm bank.
+    """
+    if not param_names:
+        return False
+    for name in param_names:
+        if not (name.endswith("w13_weight") or name.endswith("w2_weight")):
+            return False
+    return is_unquant_expert_params(param_names)

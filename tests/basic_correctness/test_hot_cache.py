@@ -81,3 +81,28 @@ def test_hot_cache_tiny_mixtral_compact_cold_spill(tmp_path):
         ],
         ["--enforce-eager"],
     )
+
+
+_AWQ = [
+    "--quantization",
+    "awq",
+    "--dtype",
+    "half",
+    "--enforce-eager",
+]
+
+
+def test_hot_cache_tinyllama_awq():
+    compare_two_settings(
+        "TheBloke/TinyLlama-1.1B-Chat-v0.3-AWQ",
+        [*_HC, *_AWQ],
+        _AWQ,
+    )
+
+
+def test_hot_cache_tiny_mixtral_awq_bank():
+    compare_two_settings(
+        "TitanML/tiny-mixtral-AWQ-4bit",
+        [*_HC, *_AWQ],
+        _AWQ,
+    )

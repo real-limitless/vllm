@@ -7,9 +7,13 @@ import torch.nn.functional as F
 from vllm.model_executor.hot_cache.expert_cache import (
     ExpertCache,
     LayerExpertHost,
+    can_compact_moe,
     compute_expert_slots,
+    is_unquant_expert_params,
+    primary_moe_param_names,
     remap_topk_ids,
     split_expert_waves,
+    stream_cold_moe_supported,
 )
 from vllm.model_executor.offloader.base import NoopOffloader
 
@@ -27,6 +31,80 @@ def _cache(s: int = 4, e: int = 16, layer: int = 0) -> ExpertCache:
             layer: LayerExpertHost(layer, w13_host, w2_host, "w13_weight", "w2_weight")
         },
     )
+
+
+def test_can_compact_moe_weight_or_qweight():
+    unquant = ["mlp.experts.w13_weight", "mlp.experts.w2_weight"]
+    awq = [
+        "mlp.experts.w13_qweight",
+        "mlp.experts.w2_qweight",
+        "mlp.experts.w13_scales",
+        "mlp.experts.w2_scales",
+    ]
+    assert can_compact_moe(unquant)
+    assert not can_compact_moe(awq)
+    assert primary_moe_param_names(awq) == (
+        "mlp.experts.w13_qweight",
+        "mlp.experts.w2_qweight",
+    )
+    assert not can_compact_moe(["w13_scales"])
+
+
+def test_e_axis_extra_names_finds_post_classify_params():
+    import torch.nn as nn
+
+    from vllm.model_executor.hot_cache.manager import _e_axis_extra_names
+    from vllm.model_executor.hot_cache.units import CacheUnit, CacheUnitId, UnitKind
+
+    class _Leaf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w13_qweight = nn.Parameter(torch.zeros(4, 2), requires_grad=False)
+            self.w2_qweight = nn.Parameter(torch.zeros(4, 2), requires_grad=False)
+            self.w13_scales = nn.Parameter(torch.zeros(4, 3), requires_grad=False)
+            self.w13_g_idx = nn.Parameter(
+                torch.zeros(4, 0, dtype=torch.int32), requires_grad=False
+            )
+
+    class _Blk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = _Leaf()
+
+    blk = _Blk()
+    unit = CacheUnit(
+        id=CacheUnitId(0, UnitKind.MOE_EXPERTS, "e"),
+        module=blk,
+        param_names=["experts.w13_qweight", "experts.w2_qweight"],
+        nbytes=8,
+    )
+    extras = _e_axis_extra_names(unit, 4)
+    assert "experts.w13_scales" in extras
+    assert "experts.w13_g_idx" in extras
+    assert "experts.w13_qweight" not in extras
+
+
+def test_stream_cold_moe_supported_unquant_only():
+    unquant = ["mlp.experts.w13_weight", "mlp.experts.w2_weight"]
+    assert is_unquant_expert_params(unquant)
+    assert stream_cold_moe_supported(unquant)
+    awq = [
+        "mlp.experts.w13_qweight",
+        "mlp.experts.w2_qweight",
+        "mlp.experts.w13_scales",
+        "mlp.experts.w2_scales",
+    ]
+    assert not is_unquant_expert_params(awq)
+    assert not stream_cold_moe_supported(awq)
+    mxfp4 = [
+        "mlp.experts.w13_weight",
+        "mlp.experts.w2_weight",
+        "mlp.experts.w13_weight_scale",
+        "mlp.experts.w2_weight_scale",
+    ]
+    assert not stream_cold_moe_supported(mxfp4)
+    assert not stream_cold_moe_supported([])
+    assert not stream_cold_moe_supported(["w13_weight"])
 
 
 def test_compute_expert_slots_explicit_and_auto():
